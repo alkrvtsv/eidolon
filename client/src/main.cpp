@@ -27,6 +27,7 @@ using json = nlohmann::json;
 struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     uint64_t captureTimestampUs{0};
+    uint64_t generation{0};
 };
 
 static void EnableHighDPI() {
@@ -219,6 +220,7 @@ int main(int argc, char* argv[]) {
     });
 
     SPSCQueue<EncodedVideoPacket, 32> videoQueue;
+    std::atomic<uint64_t> recoveryGeneration{0};
     HANDLE videoEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::atomic<bool> renderRunning{true};
     std::atomic<bool> pendingResize{false};
@@ -235,8 +237,17 @@ int main(int argc, char* argv[]) {
 
         uint32_t frameCount = 0;
         auto lastFpsTime = std::chrono::steady_clock::now();
+        uint64_t decoderGeneration = 0;
+        auto applyPendingReset = [&]() {
+            const auto requested = recoveryGeneration.load(std::memory_order_acquire);
+            if (decoderGeneration != requested) {
+                decoder.Flush();
+                decoderGeneration = requested;
+            }
+        };
 
         while (renderRunning.load(std::memory_order_relaxed)) {
+            applyPendingReset();
             if (pendingResize.exchange(false)) {
                 uint32_t w = targetWidth.load();
                 uint32_t h = targetHeight.load();
@@ -249,7 +260,8 @@ int main(int argc, char* argv[]) {
                 renderer.ToggleHUD();
             }
 
-            while (videoQueue.Empty() && renderRunning.load(std::memory_order_relaxed)) {
+            while (videoQueue.Empty() && renderRunning.load(std::memory_order_relaxed) &&
+                   decoderGeneration == recoveryGeneration.load(std::memory_order_acquire)) {
             DWORD waitRes = WaitForSingleObject(videoEvent, 16);
             if (waitRes == WAIT_TIMEOUT && client.IsConnected()) {
                 auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -280,13 +292,21 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        auto w0 = std::chrono::high_resolution_clock::now();
-        renderer.WaitForFrameLatency(50);
-        auto w1 = std::chrono::high_resolution_clock::now();
-        metrics.waitLatencyMs = std::chrono::duration<float, std::milli>(w1 - w0).count();
-
         EncodedVideoPacket pkt;
         if (videoQueue.Pop(pkt)) {
+            applyPendingReset();
+            if (pkt.generation != decoderGeneration) {
+                continue;
+            }
+
+            auto w0 = std::chrono::high_resolution_clock::now();
+            renderer.WaitForFrameLatency(50);
+            auto w1 = std::chrono::high_resolution_clock::now();
+            metrics.waitLatencyMs = std::chrono::duration<float, std::milli>(w1 - w0).count();
+            if (pkt.generation != recoveryGeneration.load(std::memory_order_acquire)) {
+                continue;
+            }
+
             metrics.frameSizeKb = static_cast<float>(pkt.data.size()) / 1024.0f;
             metrics.videoQueueSize = videoQueue.Size();
 
@@ -327,9 +347,11 @@ int main(int argc, char* argv[]) {
         client.SendInputData(data, size);
     });
 
-    client.SetOnWaitingForIDRCallback([&]() {
-        decoder.Flush();
-    });
+    auto requestDecoderReset = [&]() {
+        recoveryGeneration.fetch_add(1, std::memory_order_release);
+        SetEvent(videoEvent);
+    };
+    client.SetOnWaitingForIDRCallback(requestDecoderReset);
 
     client.SetVideoCallback([&](const uint8_t* data, size_t size, uint64_t timestampUs) {
         auto now = std::chrono::steady_clock::now();
@@ -342,15 +364,15 @@ int main(int argc, char* argv[]) {
             now.time_since_epoch()).count()), std::memory_order_relaxed);
 
         EncodedVideoPacket pkt;
+        pkt.generation = recoveryGeneration.load(std::memory_order_acquire);
         pkt.data.assign(data, data + size);
         pkt.captureTimestampUs = timestampUs;
         if (videoQueue.Push(std::move(pkt))) {
             SetEvent(videoEvent);
         } else {
             clientQueuePushFails.fetch_add(1, std::memory_order_relaxed);
+            requestDecoderReset();
             client.NotifyFrameDropped();
-            decoder.Flush();
-            SetEvent(videoEvent);
         }
     });
 
