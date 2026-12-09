@@ -1,4 +1,5 @@
 #include "audio/wasapi_opus_capturer.h"
+#include "protocol.h"
 #include <windows.h>
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
@@ -296,7 +297,7 @@ bool WasapiOpusCapturer::Start() {
         size_t ringAvailable = 0;
         std::vector<float> resampleOutBuffer(kMaxResampleFloats, 0.0f);
         std::vector<float> encodeFrameBuffer(kOpusFrameFloats, 0.0f);
-        std::vector<uint8_t> opusPacket(4000);
+        std::vector<uint8_t> opusPacket(ProtocolLimits::OPUS_PACKET_BYTES);
 
         while (running_) {
             if (!deviceReady_) {

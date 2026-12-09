@@ -1,4 +1,6 @@
 #include "decoder/ffmpeg_d3d11va_decoder.h"
+#include <algorithm>
+#include <limits>
 #include <iostream>
 
 FFmpegD3D11VADecoder::FFmpegD3D11VADecoder() = default;
@@ -137,12 +139,19 @@ void FFmpegD3D11VADecoder::Shutdown() noexcept {
     device_.Reset();
 }
 
-bool FFmpegD3D11VADecoder::Decode(const uint8_t* data, size_t size, bool render) {
-    if (!codecContext_ || !packet_ || !frame_ || !data || size == 0) {
+bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool render) {
+    if (!codecContext_ || !parserContext_ || !packet_ || !frame_ || paddedFrame.size() <= AV_INPUT_BUFFER_PADDING_SIZE) {
         return false;
     }
 
-    uint8_t* parseData = const_cast<uint8_t*>(data);
+    const auto size = paddedFrame.size() - AV_INPUT_BUFFER_PADDING_SIZE;
+    const auto padding = paddedFrame.last(AV_INPUT_BUFFER_PADDING_SIZE);
+    if (size > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
+        std::any_of(padding.begin(), padding.end(), [](uint8_t value) { return value != 0; })) {
+        return false;
+    }
+
+    const uint8_t* parseData = paddedFrame.data();
     int parseSize = static_cast<int>(size);
 
     while (parseSize > 0) {
@@ -158,7 +167,7 @@ bool FFmpegD3D11VADecoder::Decode(const uint8_t* data, size_t size, bool render)
             0
         );
 
-        if (parsedBytes < 0) {
+        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0)) {
             return false;
         }
 

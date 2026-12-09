@@ -69,6 +69,8 @@ private:
 
 class SessionExecutor {
 public:
+    static constexpr std::size_t MAX_PENDING_OPERATIONS = 256;
+
     ~SessionExecutor() { Stop(); }
 
     void Start(std::function<void()> closeSession) {
@@ -141,7 +143,7 @@ public:
                     if (mailbox->stopping || mailbox->overflow) {
                         return;
                     }
-                    if (mailbox->tasks.size() == kMaxPendingOperations) {
+                    if (mailbox->tasks.size() == MAX_PENDING_OPERATIONS) {
                         mailbox->overflow = true;
                     } else {
                         mailbox->tasks.emplace_back([callback, args = std::make_tuple(std::move(args)...)]() mutable {
@@ -155,8 +157,6 @@ public:
     }
 
 private:
-    static constexpr std::size_t kMaxPendingOperations = 256;
-
     struct Mailbox {
         std::mutex mutex;
         std::condition_variable ready;

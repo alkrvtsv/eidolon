@@ -1,6 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <span>
+#include <type_traits>
 
 #pragma pack(push, 1)
 
@@ -95,3 +100,37 @@ struct NackMessage {
     uint16_t count{0};
 };
 #pragma pack(pop)
+
+namespace ProtocolLimits {
+
+inline constexpr std::size_t CURSOR_SIDE = 256;
+inline constexpr std::size_t CURSOR_MESSAGE_BYTES = 128 * 1024;
+inline constexpr std::size_t OPUS_PACKET_BYTES = 4000;
+inline constexpr uint16_t NACK_PACKETS = 64;
+inline constexpr std::size_t RTP_HEADER_BYTES = 12;
+inline constexpr std::size_t RTP_PAYLOAD_BYTES = 1120;
+inline constexpr std::size_t HEVC_START_CODE_BYTES = 4;
+inline constexpr std::size_t RTP_SEQUENCE_WINDOW = (std::numeric_limits<int16_t>::max)();
+inline constexpr std::size_t VIDEO_FRAME_BYTES =
+    RTP_SEQUENCE_WINDOW * (RTP_PAYLOAD_BYTES + HEVC_START_CODE_BYTES);
+inline constexpr uint32_t MAX_BITRATE_KBPS = (std::numeric_limits<uint32_t>::max)() / 1250;
+
+}
+
+template <typename Message>
+std::optional<Message> ReadPackedMessage(std::span<const uint8_t> bytes) noexcept {
+    static_assert(std::is_trivially_copyable_v<Message>);
+    Message message{};
+    if (bytes.size() != sizeof(Message) || bytes.front() != static_cast<uint8_t>(message.type)) {
+        return std::nullopt;
+    }
+    std::memcpy(&message, bytes.data(), sizeof(Message));
+    return message;
+}
+
+inline bool IsValidCursorShape(const CursorShapeMessage& shape, std::size_t payloadSize) noexcept {
+    return shape.width > 0 && shape.width <= ProtocolLimits::CURSOR_SIDE &&
+           shape.height > 0 && shape.height <= ProtocolLimits::CURSOR_SIDE &&
+           payloadSize == shape.dataSize && payloadSize == shape.width * shape.height * 4 &&
+           payloadSize <= ProtocolLimits::CURSOR_MESSAGE_BYTES - sizeof(CursorShapeMessage);
+}

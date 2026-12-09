@@ -22,10 +22,9 @@ void SignalingClient::Connect() {
     }));
 
     ws_->onMessage(SessionGate::Guard(callbacks, [this](std::variant<rtc::binary, std::string> data) {
-        if (std::holds_alternative<std::string>(data)) {
-            if (onMessageReceived_) {
-                onMessageReceived_(std::get<std::string>(data));
-            }
+        const auto* message = std::get_if<std::string>(&data);
+        if (message && !message->empty() && message->size() <= ws_->maxMessageSize() && onMessageReceived_) {
+            onMessageReceived_(*message);
         }
     }));
 

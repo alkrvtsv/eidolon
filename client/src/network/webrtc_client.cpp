@@ -1,6 +1,6 @@
 #include "network/webrtc_client.h"
-#include <nlohmann/json.hpp>
-#include <cstring>
+#include "signaling_message.h"
+#include <algorithm>
 #include <iostream>
 
 using json = nlohmann::json;
@@ -67,24 +67,28 @@ void WebRTCClient::RecreatePeerConnection() {
             audioChannel_->onMessage(SessionGate::Guard(session, [this](std::variant<rtc::binary, std::string> data) {
                 if (std::holds_alternative<rtc::binary>(data) && audioCallback_) {
                     const auto& bin = std::get<rtc::binary>(data);
-                    audioCallback_(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
+                    if (!bin.empty() && bin.size() <= ProtocolLimits::OPUS_PACKET_BYTES) {
+                        audioCallback_(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
+                    }
                 }
             }));
         } else if (label == "cursor" && !cursorChannel_) {
             cursorChannel_ = dc;
             cursorChannel_->onMessage(SessionGate::Guard(session, [this](std::variant<rtc::binary, std::string> data) {
-                if (std::holds_alternative<rtc::binary>(data)) {
-                    const auto& bin = std::get<rtc::binary>(data);
-                    if (bin.size() >= sizeof(MessageType)) {
-                        auto type = *reinterpret_cast<const MessageType*>(bin.data());
-                        if (type == MessageType::CursorPosition && bin.size() >= sizeof(CursorPositionMessage) && cursorPositionCallback_) {
-                            const auto* pos = reinterpret_cast<const CursorPositionMessage*>(bin.data());
-                            cursorPositionCallback_(*pos);
-                        } else if (type == MessageType::CursorShape && bin.size() >= sizeof(CursorShapeMessage) && cursorShapeCallback_) {
-                            const auto* shape = reinterpret_cast<const CursorShapeMessage*>(bin.data());
-                            const uint8_t* shapeData = reinterpret_cast<const uint8_t*>(bin.data()) + sizeof(CursorShapeMessage);
-                            cursorShapeCallback_(*shape, shapeData);
-                        }
+                const auto* bin = std::get_if<rtc::binary>(&data);
+                if (!bin || bin->empty()) return;
+
+                const std::span bytes(reinterpret_cast<const uint8_t*>(bin->data()), bin->size());
+                if (bytes.front() == static_cast<uint8_t>(MessageType::CursorPosition)) {
+                    if (const auto pos = ReadPackedMessage<CursorPositionMessage>(bytes);
+                        pos && pos->visible <= 1 && cursorPositionCallback_) {
+                        cursorPositionCallback_(*pos);
+                    }
+                } else if (cursorShapeCallback_ && bytes.size() >= sizeof(CursorShapeMessage)) {
+                    const auto shape = ReadPackedMessage<CursorShapeMessage>(bytes.first(sizeof(CursorShapeMessage)));
+                    const auto pixels = bytes.subspan(sizeof(CursorShapeMessage));
+                    if (shape && IsValidCursorShape(*shape, pixels.size())) {
+                        cursorShapeCallback_(*shape, pixels.data());
                     }
                 }
             }));
@@ -162,7 +166,8 @@ void WebRTCClient::CheckAndSendFeedback() {
 }
 
 void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
-    if (!data || size < 12) return;
+    if (!data || size < ProtocolLimits::RTP_HEADER_BYTES + 2 ||
+        size > ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES) return;
 
     periodReceivedPackets_++;
     periodByteCount_ += size;
@@ -249,6 +254,7 @@ void WebRTCClient::DrainReorderBuffer() {
 }
 
 void WebRTCClient::DispatchAssembledFrame() {
+    framePacketCount_ = 0;
     if (!assembledFrameBuffer_.empty() && !isFrameCorrupted_) {
         if (waitingForIDR_) {
             if (ContainsKeyframeNal()) {
@@ -298,17 +304,19 @@ void WebRTCClient::DispatchAssembledFrame() {
 }
 
 void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
-    if (!data || size < 12) return;
-
     bool marker = (data[1] & 0x80) != 0;
     uint32_t rtpTimestamp = (static_cast<uint32_t>(data[4]) << 24) |
                             (static_cast<uint32_t>(data[5]) << 16) |
                             (static_cast<uint32_t>(data[6]) << 8) |
                             static_cast<uint32_t>(data[7]);
 
-    const uint8_t* payload = data + 12;
-    size_t payloadSize = size - 12;
-    if (payloadSize == 0) return;
+    const uint8_t* payload = data + ProtocolLimits::RTP_HEADER_BYTES;
+    size_t payloadSize = size - ProtocolLimits::RTP_HEADER_BYTES;
+
+    if (frameRejected_) {
+        if (rtpTimestamp == currentFrameTimestamp_) return;
+        frameRejected_ = false;
+    }
 
     if (hasFrameData_ && rtpTimestamp != currentFrameTimestamp_) {
         DispatchAssembledFrame();
@@ -325,9 +333,13 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
     }
 
     uint8_t nalType = (payload[0] >> 1) & 0x3F;
+    if (framePacketCount_ == ProtocolLimits::RTP_SEQUENCE_WINDOW || (nalType == 49 && payloadSize < 4)) {
+        RejectCurrentVideoFrame();
+        return;
+    }
+    ++framePacketCount_;
 
     if (nalType == 49) {
-        if (payloadSize < 3) return;
         uint8_t payloadHdr0 = payload[0];
         uint8_t payloadHdr1 = payload[1];
         uint8_t fuHeader = payload[2];
@@ -364,6 +376,28 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
 
     if (marker) {
         DispatchAssembledFrame();
+    }
+}
+
+void WebRTCClient::RejectCurrentVideoFrame() {
+    frameRejected_ = true;
+    framePacketCount_ = 0;
+    assembledFrameBuffer_.clear();
+    fuBuffer_.clear();
+    hasFrameData_ = false;
+    receivedSpsPps_ = false;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!waitingForIDR_) {
+        waitingForIDR_ = true;
+        waitingForIDRSince_ = now;
+        if (onWaitingForIDR_) {
+            onWaitingForIDR_();
+        }
+    }
+    if (now - lastIdrRequestTime_ >= std::chrono::milliseconds(150)) {
+        lastIdrRequestTime_ = now;
+        RequestIDR();
     }
 }
 
@@ -412,6 +446,8 @@ void WebRTCClient::CloseSession() noexcept {
     waitingForIDR_ = false;
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
+    framePacketCount_ = 0;
+    frameRejected_ = false;
     networkMetrics_ = {};
     periodReceivedPackets_ = 0;
     periodLostPackets_ = 0;
@@ -432,40 +468,45 @@ void WebRTCClient::ProcessSignalingMessage(const std::string& msg) {
 
 void WebRTCClient::HandleSignalingMessage(const std::string& msg) {
     try {
-        auto data = json::parse(msg);
-        std::string type = data.value("type", "");
+        const auto data = ParseSignalingMessage(msg);
+        const auto* type = FindSignalingString(data, "type");
+        if (!type) return;
 
-        if (type == "offer") {
+        if (*type == "offer") {
+            const auto* sdp = FindSignalingString(data, "sdp");
+            if (!sdp || sdp->empty()) return;
+            rtc::Description offer(*sdp, *type);
+            if (!offer.hasAudioOrVideo()) return;
             std::cout << "[WebRTC Client] Received Offer -> Setting Remote Description" << std::endl;
             if (hasRemoteDescription_) {
                 std::cout << "[WebRTC Client] Recreating PC for new session" << std::endl;
                 CloseSession();
             }
-            if (!pc_) {
-                RecreatePeerConnection();
+            try {
+                if (!pc_) {
+                    RecreatePeerConnection();
+                }
+                pc_->setRemoteDescription(std::move(offer));
+            } catch (...) {
+                CloseSession();
+                throw;
             }
-            pc_->setRemoteDescription(rtc::Description(data["sdp"], type));
             hasRemoteDescription_ = true;
+            ApplyPendingIceCandidates(*pc_, pendingCandidates_);
+        } else if (*type == "ice_candidate") {
+            const auto* value = FindSignalingString(data, "candidate");
+            const auto* mid = FindSignalingString(data, "sdpMid");
+            if (!value || value->empty() || !mid) return;
 
-            for (const auto& [cand, mid] : pendingCandidates_) {
-                pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
-            }
-            pendingCandidates_.clear();
-        } else if (type == "ice_candidate") {
-            std::string cand = data["candidate"];
-            std::string mid = data["sdpMid"];
-
+            rtc::Candidate candidate(*value, *mid);
             if (hasRemoteDescription_) {
-                pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
-            } else {
-                pendingCandidates_.emplace_back(cand, mid);
+                pc_->addRemoteCandidate(std::move(candidate));
+            } else if (pendingCandidates_.size() < SessionExecutor::MAX_PENDING_OPERATIONS) {
+                pendingCandidates_.push_back(std::move(candidate));
             }
         }
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Client] Signaling Error: " << e.what() << std::endl;
-        if (!hasRemoteDescription_) {
-            CloseSession();
-        }
     }
 }
 
@@ -504,11 +545,11 @@ void WebRTCClient::ApplyClientConfig(const ClientConfigMessage& config) {
 
 void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     auto control = controlChannel_.load();
-    if (!control || !control->isOpen()) return;
+    if (!control || !control->isOpen() || count == 0) return;
     NackMessage msg;
     msg.type = MessageType::NackRequest;
     msg.firstSeq = firstSeq;
-    msg.count = count;
+    msg.count = (std::min)(count, ProtocolLimits::NACK_PACKETS);
     rtc::binary payload(
         reinterpret_cast<const std::byte*>(&msg),
         reinterpret_cast<const std::byte*>(&msg) + sizeof(NackMessage)

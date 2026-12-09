@@ -58,6 +58,7 @@ private:
     void OnRtpPacketReceived(const uint8_t* data, size_t size);
     void DrainReorderBuffer();
     void ProcessOrderedPacket(const uint8_t* data, size_t size);
+    void RejectCurrentVideoFrame();
     void DispatchAssembledFrame();
     void CheckAndSendFeedback();
     void HandleSignalingMessage(const std::string& msg);
@@ -91,7 +92,7 @@ private:
     std::atomic<bool> connected_{false};
     bool hasRemoteDescription_{false};
     bool restartRequested_{false};
-    std::vector<std::pair<std::string, std::string>> pendingCandidates_;
+    std::vector<rtc::Candidate> pendingCandidates_;
 
     ClientConfigMessage pendingConfig_{};
     bool hasPendingConfig_{false};
@@ -103,6 +104,8 @@ private:
     std::vector<uint8_t> assembledFrameBuffer_;
     std::vector<uint8_t> fuBuffer_;
     uint32_t currentFrameTimestamp_{0};
+    std::size_t framePacketCount_{0};
+    bool frameRejected_{false};
     bool hasFrameData_{false};
     bool receivedSpsPps_{false};
     bool isFrameCorrupted_{false};

@@ -184,24 +184,38 @@ int main() {
         });
 
         streamer.SetInputCallback([&](const uint8_t* data, size_t size) {
-            if (size < sizeof(MessageType)) return;
-            auto type = *reinterpret_cast<const MessageType*>(data);
-
-            if (type == MessageType::InputMouseAbsolute && size >= sizeof(MouseAbsoluteMessage)) {
-                const auto* msg = reinterpret_cast<const MouseAbsoluteMessage*>(data);
-                inputInjector.InjectMouseAbsolute(msg->x, msg->y);
-            } else if (type == MessageType::InputMouseRelative && size >= sizeof(MouseRelativeMessage)) {
-                const auto* msg = reinterpret_cast<const MouseRelativeMessage*>(data);
-                inputInjector.InjectMouseRelative(msg->deltaX, msg->deltaY);
-            } else if (type == MessageType::InputMouseButton && size >= sizeof(MouseButtonMessage)) {
-                const auto* msg = reinterpret_cast<const MouseButtonMessage*>(data);
-                inputInjector.InjectMouseButton(msg->button, msg->pressed != 0);
-            } else if (type == MessageType::InputMouseWheel && size >= sizeof(MouseWheelMessage)) {
-                const auto* msg = reinterpret_cast<const MouseWheelMessage*>(data);
-                inputInjector.InjectMouseWheel(msg->deltaX, msg->deltaY);
-            } else if (type == MessageType::InputKeyboard && size >= sizeof(KeyboardMessage)) {
-                const auto* msg = reinterpret_cast<const KeyboardMessage*>(data);
-                inputInjector.InjectKeyboard(msg->vkCode, msg->pressed != 0);
+            if (size == 0) return;
+            const std::span bytes(data, size);
+            switch (static_cast<MessageType>(bytes.front())) {
+            case MessageType::InputMouseAbsolute:
+                if (const auto msg = ReadPackedMessage<MouseAbsoluteMessage>(bytes)) {
+                    inputInjector.InjectMouseAbsolute(msg->x, msg->y);
+                }
+                break;
+            case MessageType::InputMouseRelative:
+                if (const auto msg = ReadPackedMessage<MouseRelativeMessage>(bytes)) {
+                    inputInjector.InjectMouseRelative(msg->deltaX, msg->deltaY);
+                }
+                break;
+            case MessageType::InputMouseButton:
+                if (const auto msg = ReadPackedMessage<MouseButtonMessage>(bytes);
+                    msg && msg->button >= 1 && msg->button <= 5 && msg->pressed <= 1) {
+                    inputInjector.InjectMouseButton(msg->button, msg->pressed != 0);
+                }
+                break;
+            case MessageType::InputMouseWheel:
+                if (const auto msg = ReadPackedMessage<MouseWheelMessage>(bytes)) {
+                    inputInjector.InjectMouseWheel(msg->deltaX, msg->deltaY);
+                }
+                break;
+            case MessageType::InputKeyboard:
+                if (const auto msg = ReadPackedMessage<KeyboardMessage>(bytes);
+                    msg && msg->vkCode >= 1 && msg->vkCode <= 254 && msg->pressed <= 1) {
+                    inputInjector.InjectKeyboard(msg->vkCode, msg->pressed != 0);
+                }
+                break;
+            default:
+                break;
             }
         });
         streamer.SetInputResetCallback([&]() noexcept {

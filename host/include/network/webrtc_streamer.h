@@ -55,6 +55,7 @@ private:
     void SetPeerConnected(bool connected);
     void HandleSignalingMessage(const std::string& msg);
     void SetupDataChannels(const std::shared_ptr<SessionGate>& session);
+    void HandleControlMessage(std::span<const uint8_t> bytes);
     void SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp);
     void OnNetworkFeedback(const NetworkFeedbackMessage& fb);
     void RetransmitPackets(const NackMessage& nack);
@@ -66,7 +67,6 @@ private:
     std::deque<StoredRtpPacket> retransmitBuffer_;
     std::mutex retransmitMutex_;
     static constexpr size_t kMaxRetransmitBufferSize = 1024;
-    static constexpr uint16_t kMaxNackCount = 64;
 
     std::shared_ptr<rtc::PeerConnection> pc_;
     std::shared_ptr<rtc::Track> videoTrack_;
@@ -82,7 +82,7 @@ private:
     std::atomic<bool> peerConnected_{false};
     std::mutex inputMutex_;
     bool hasRemoteDescription_{false};
-    std::vector<std::pair<std::string, std::string>> pendingCandidates_;
+    std::vector<rtc::Candidate> pendingCandidates_;
 
     uint16_t rtpSequenceNumber_{0};
     uint32_t rtpSsrc_{0x12345678};

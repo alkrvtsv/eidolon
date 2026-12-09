@@ -1,4 +1,5 @@
 #include "input/windows_input_injector.h"
+#include <limits>
 
 WindowsInputInjector::WindowsInputInjector() = default;
 
@@ -64,6 +65,11 @@ void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
 }
 
 void WindowsInputInjector::InjectMouseWheel(int32_t deltaX, int32_t deltaY) {
+    constexpr int32_t MIN_WHEEL_STEPS = (std::numeric_limits<int32_t>::min)() / WHEEL_DELTA;
+    constexpr int32_t MAX_WHEEL_STEPS = (std::numeric_limits<int32_t>::max)() / WHEEL_DELTA;
+    if (deltaX < MIN_WHEEL_STEPS || deltaX > MAX_WHEEL_STEPS ||
+        deltaY < MIN_WHEEL_STEPS || deltaY > MAX_WHEEL_STEPS) return;
+
     if (deltaY != 0) {
         INPUT input = {};
         input.type = INPUT_MOUSE;

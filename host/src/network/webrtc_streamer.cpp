@@ -1,5 +1,5 @@
 #include "network/webrtc_streamer.h"
-#include <nlohmann/json.hpp>
+#include "signaling_message.h"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -8,7 +8,7 @@
 using json = nlohmann::json;
 
 WebRTCStreamer::WebRTCStreamer() {
-    rtpPacketBuffer_.resize(1500);
+    rtpPacketBuffer_.resize(ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES);
     lastBitrateIncreaseTime_ = std::chrono::steady_clock::now();
 }
 
@@ -71,7 +71,7 @@ void WebRTCStreamer::SetPeerConnected(bool connected) {
 }
 
 void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
-    uint32_t totalPackets = fb.receivedPackets + fb.lostPackets;
+    const uint64_t totalPackets = static_cast<uint64_t>(fb.receivedPackets) + fb.lostPackets;
     if (totalPackets == 0) return;
 
     float lossRate = static_cast<float>(fb.lostPackets) / static_cast<float>(totalPackets);
@@ -79,7 +79,7 @@ void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
 
     if (lossRate > 0.05f) {
         uint32_t newBitrate = static_cast<uint32_t>(currentBitrateBps_ * 0.85f);
-        newBitrate = (std::max)(newBitrate, kMinBitrateBps);
+        newBitrate = std::clamp(newBitrate, (std::min)(kMinBitrateBps, maxBitrateBps_), maxBitrateBps_);
 
         if (newBitrate != currentBitrateBps_) {
             currentBitrateBps_ = newBitrate;
@@ -133,35 +133,52 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
     controlInit.reliability.unordered = false;
     controlChannel_ = pc_->createDataChannel("control", controlInit);
 
-    controlChannel_->onMessage(sessionExecutor_.Bind(session, [this](std::variant<rtc::binary, std::string> data) {
-        if (std::holds_alternative<rtc::binary>(data)) {
-            const auto& bin = std::get<rtc::binary>(data);
-            if (bin.size() >= sizeof(MessageType)) {
-                auto type = *reinterpret_cast<const MessageType*>(bin.data());
-                if (type == MessageType::ControlCommand && bin.size() >= sizeof(ControlCommandMessage)) {
-                    const auto* cmd = reinterpret_cast<const ControlCommandMessage*>(bin.data());
-                    if (controlCallback_) {
-                        controlCallback_(cmd->command);
-                    }
-                } else if (type == MessageType::ClientConfig && bin.size() >= sizeof(ClientConfigMessage)) {
-                    const auto* cfg = reinterpret_cast<const ClientConfigMessage*>(bin.data());
-                    if (cfg->maxBitrateKbps > 0) {
-                        maxBitrateBps_ = cfg->maxBitrateKbps * 1000;
-                        currentBitrateBps_ = (std::min)(currentBitrateBps_, maxBitrateBps_);
-                    }
-                    if (clientConfigCallback_) {
-                        clientConfigCallback_(*cfg);
-                    }
-                } else if (type == MessageType::NetworkFeedback && bin.size() >= sizeof(NetworkFeedbackMessage)) {
-                    const auto* fb = reinterpret_cast<const NetworkFeedbackMessage*>(bin.data());
-                    OnNetworkFeedback(*fb);
-                } else if (type == MessageType::NackRequest && bin.size() >= sizeof(NackMessage)) {
-                    const auto* nack = reinterpret_cast<const NackMessage*>(bin.data());
-                    RetransmitPackets(*nack);
-                }
+    auto dispatchControl = sessionExecutor_.Bind(session, [this](const rtc::binary& bytes) {
+        HandleControlMessage({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
+    });
+    controlChannel_->onMessage([dispatchControl = std::move(dispatchControl)](std::variant<rtc::binary, std::string> data) {
+        if (auto* bin = std::get_if<rtc::binary>(&data); bin && !bin->empty() &&
+            bin->size() <= sizeof(ClientConfigMessage)) {
+            dispatchControl(std::move(*bin));
+        }
+    });
+}
+
+void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
+    switch (static_cast<MessageType>(bytes.front())) {
+    case MessageType::ControlCommand:
+        if (const auto command = ReadPackedMessage<ControlCommandMessage>(bytes);
+            command && controlCallback_ &&
+            (command->command == ControlCommandType::RequestIDR || command->command == ControlCommandType::KeepAlive)) {
+            controlCallback_(command->command);
+        }
+        break;
+    case MessageType::ClientConfig:
+        if (const auto config = ReadPackedMessage<ClientConfigMessage>(bytes);
+            config && config->width > 0 && config->height > 0 && config->maxBitrateKbps <= ProtocolLimits::MAX_BITRATE_KBPS) {
+            if (config->maxBitrateKbps > 0) {
+                maxBitrateBps_ = config->maxBitrateKbps * 1000;
+                currentBitrateBps_ = (std::min)(currentBitrateBps_, maxBitrateBps_);
+            }
+            if (clientConfigCallback_) {
+                clientConfigCallback_(*config);
             }
         }
-    }));
+        break;
+    case MessageType::NetworkFeedback:
+        if (const auto feedback = ReadPackedMessage<NetworkFeedbackMessage>(bytes)) {
+            OnNetworkFeedback(*feedback);
+        }
+        break;
+    case MessageType::NackRequest:
+        if (const auto nack = ReadPackedMessage<NackMessage>(bytes);
+            nack && nack->count > 0 && nack->count <= ProtocolLimits::NACK_PACKETS) {
+            RetransmitPackets(*nack);
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 void WebRTCStreamer::Shutdown() noexcept {
@@ -191,43 +208,48 @@ void WebRTCStreamer::ProcessSignalingMessage(const std::string& msg) {
 
 void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
     try {
-        auto data = json::parse(msg);
-        std::string type = data.value("type", "");
+        const auto data = ParseSignalingMessage(msg);
+        const auto* type = FindSignalingString(data, "type");
+        if (!type) return;
 
-        if (type == "start_session" || type == "restart") {
-            std::cout << "[WebRTC Host] " << type << " -> Starting session" << std::endl;
-            CreatePeerConnection();
-        } else if (type == "answer" && pc_) {
-            std::cout << "[WebRTC Host] Setting remote Answer" << std::endl;
-            pc_->setRemoteDescription(rtc::Description(data["sdp"], type));
-            hasRemoteDescription_ = true;
-
-            for (const auto& [cand, mid] : pendingCandidates_) {
-                pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
+        if (*type == "start_session" || *type == "restart") {
+            std::cout << "[WebRTC Host] " << *type << " -> Starting session" << std::endl;
+            try {
+                CreatePeerConnection();
+            } catch (...) {
+                CloseSession();
+                throw;
             }
-            pendingCandidates_.clear();
-        } else if (type == "ice_candidate" && pc_) {
-            std::string cand = data["candidate"];
-            std::string mid = data["sdpMid"];
+        } else if (*type == "answer" && pc_) {
+            const auto* sdp = FindSignalingString(data, "sdp");
+            if (!sdp || sdp->empty()) return;
+            rtc::Description answer(*sdp, *type);
+            if (!answer.hasAudioOrVideo()) return;
+            std::cout << "[WebRTC Host] Setting remote Answer" << std::endl;
+            pc_->setRemoteDescription(std::move(answer));
+            hasRemoteDescription_ = true;
+            ApplyPendingIceCandidates(*pc_, pendingCandidates_);
+        } else if (*type == "ice_candidate" && pc_) {
+            const auto* value = FindSignalingString(data, "candidate");
+            const auto* mid = FindSignalingString(data, "sdpMid");
+            if (!value || value->empty() || !mid) return;
 
+            rtc::Candidate candidate(*value, *mid);
             if (hasRemoteDescription_) {
-                pc_->addRemoteCandidate(rtc::Candidate(cand, mid));
-            } else {
-                pendingCandidates_.emplace_back(cand, mid);
+                pc_->addRemoteCandidate(std::move(candidate));
+            } else if (pendingCandidates_.size() < SessionExecutor::MAX_PENDING_OPERATIONS) {
+                pendingCandidates_.push_back(std::move(candidate));
             }
         }
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Host] Signaling Error: " << e.what() << std::endl;
-        if (!hasRemoteDescription_) {
-            CloseSession();
-        }
     }
 }
 
 void WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp) {
     if (!videoTrack_ || !videoTrack_->isOpen()) return;
 
-    size_t packetSize = 12 + payloadSize;
+    size_t packetSize = ProtocolLimits::RTP_HEADER_BYTES + payloadSize;
     if (rtpPacketBuffer_.size() < packetSize) {
         rtpPacketBuffer_.resize(packetSize);
     }
@@ -246,7 +268,7 @@ void WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, b
     rtp[10] = static_cast<uint8_t>((rtpSsrc_ >> 8) & 0xFF);
     rtp[11] = static_cast<uint8_t>(rtpSsrc_ & 0xFF);
 
-    std::memcpy(rtp + 12, payload, payloadSize);
+    std::memcpy(rtp + ProtocolLimits::RTP_HEADER_BYTES, payload, payloadSize);
 
     uint16_t currentSeq = rtpSequenceNumber_;
     rtpSequenceNumber_++;
@@ -311,8 +333,6 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
             nals.push_back({prevNalPayloadStart, size - prevNalPayloadStart});
         }
 
-        constexpr size_t kMaxRtpPayload = 1120;
-
         for (size_t nalIdx = 0; nalIdx < nals.size(); ++nalIdx) {
             const auto& nal = nals[nalIdx];
             if (nal.payloadSize == 0) continue;
@@ -321,7 +341,7 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
             size_t nalSize = nal.payloadSize;
             bool isLastNal = (nalIdx == nals.size() - 1);
 
-            if (nalSize <= kMaxRtpPayload) {
+            if (nalSize <= ProtocolLimits::RTP_PAYLOAD_BYTES) {
                 bool marker = isLastNal;
                 SendRtpPacket(nalData, nalSize, marker, rtpTimestamp);
             } else {
@@ -338,7 +358,7 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
                 bool isStart = true;
 
                 while (payloadRemaining > 0) {
-                    size_t chunkPayloadSize = (std::min)(kMaxRtpPayload - 3, payloadRemaining);
+                    size_t chunkPayloadSize = (std::min)(ProtocolLimits::RTP_PAYLOAD_BYTES - 3, payloadRemaining);
                     bool isEnd = (chunkPayloadSize == payloadRemaining);
 
                     uint8_t fuHeader = (isStart ? 0x80 : 0x00) | (isEnd ? 0x40 : 0x00) | nalType;
@@ -371,8 +391,7 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
 void WebRTCStreamer::RetransmitPackets(const NackMessage& nack) {
     if (!videoTrack_ || !videoTrack_->isOpen()) return;
 
-    uint16_t count = (std::min)(nack.count, kMaxNackCount);
-    for (uint16_t i = 0; i < count; ++i) {
+    for (uint16_t i = 0; i < nack.count; ++i) {
         uint16_t targetSeq = static_cast<uint16_t>(nack.firstSeq + i);
         rtc::binary packet;
         {
@@ -409,7 +428,7 @@ void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint
 
     try {
         size_t totalSize = sizeof(CursorShapeMessage) + shape.dataSize;
-        if (totalSize > 128 * 1024) return;
+        if (totalSize > ProtocolLimits::CURSOR_MESSAGE_BYTES) return;
 
         rtc::binary payload(totalSize);
         std::memcpy(payload.data(), &shape, sizeof(CursorShapeMessage));

@@ -362,7 +362,7 @@ int main(int argc, char* argv[]) try {
                 continue;
             }
 
-            metrics.frameSizeKb = static_cast<float>(pkt.data.size()) / 1024.0f;
+            metrics.frameSizeKb = static_cast<float>(pkt.data.size() - AV_INPUT_BUFFER_PADDING_SIZE) / 1024.0f;
             metrics.videoQueueSize = videoQueue.Size();
             metrics.frameIntervalMs = pkt.frameIntervalMs;
             metrics.frameJitterMs = pkt.frameJitterMs;
@@ -371,7 +371,7 @@ int main(int argc, char* argv[]) try {
             metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
-            decoder.Decode(pkt.data.data(), pkt.data.size(), true);
+            decoder.Decode(pkt.data, true);
             frameCount++;
             clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
             lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -412,6 +412,7 @@ int main(int argc, char* argv[]) try {
     client.SetVideoCallback([&, lastPacketReceiveTime = std::chrono::steady_clock::time_point{},
                              lastFrameGeneration = uint64_t{0}](const uint8_t* data, size_t size,
                                  uint64_t timestampUs, const WebRTCClient::NetworkMetrics& networkMetrics) mutable {
+        if (size == 0 || size > ProtocolLimits::VIDEO_FRAME_BYTES) return;
         auto now = std::chrono::steady_clock::now();
         clientAssembledFrames.fetch_add(1, std::memory_order_relaxed);
         lastNetFrameReceiveMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -427,7 +428,9 @@ int main(int argc, char* argv[]) try {
         lastPacketReceiveTime = now;
         lastFrameGeneration = pkt.generation;
         pkt.networkMetrics = networkMetrics;
+        pkt.data.reserve(size + AV_INPUT_BUFFER_PADDING_SIZE);
         pkt.data.assign(data, data + size);
+        pkt.data.resize(size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
         pkt.captureTimestampUs = timestampUs;
         if (videoQueue.Push(std::move(pkt))) {
             SetEvent(videoEvent);
@@ -443,13 +446,9 @@ int main(int argc, char* argv[]) try {
     });
 
     client.SetCursorShapeCallback([cursorShapeEventId](const CursorShapeMessage& shape, const uint8_t* data) {
-        if (!data || shape.width == 0 || shape.height == 0) return;
-        if (shape.width > 256 || shape.height > 256) return;
-        size_t expectedSize = static_cast<size_t>(shape.width) * shape.height * 4;
-        if (shape.dataSize != expectedSize) return;
         auto eventData = std::make_unique<CursorShapeEventData>();
         eventData->shape = shape;
-        eventData->pixels.assign(data, data + expectedSize);
+        eventData->pixels.assign(data, data + shape.dataSize);
         PushOwnedEvent(cursorShapeEventId, std::move(eventData));
     });
     client.SetCursorPositionCallback([cursorPositionEventId](const CursorPositionMessage& pos) {
@@ -463,12 +462,13 @@ int main(int argc, char* argv[]) try {
     }));
 
     ws.onMessage(SessionGate::Guard(signalingCallbacks, [&](std::variant<rtc::binary, std::string> data) {
-        if (std::holds_alternative<std::string>(data)) {
-            client.ProcessSignalingMessage(std::get<std::string>(data));
-        } else if (std::holds_alternative<rtc::binary>(data)) {
-            const auto& bin = std::get<rtc::binary>(data);
-            std::string str(reinterpret_cast<const char*>(bin.data()), bin.size());
-            client.ProcessSignalingMessage(str);
+        const auto limit = ws.maxMessageSize();
+        if (const auto* message = std::get_if<std::string>(&data);
+            message && !message->empty() && message->size() <= limit) {
+            client.ProcessSignalingMessage(*message);
+        } else if (const auto* bin = std::get_if<rtc::binary>(&data);
+                   bin && !bin->empty() && bin->size() <= limit) {
+            client.ProcessSignalingMessage(std::string(reinterpret_cast<const char*>(bin->data()), bin->size()));
         }
     }));
 
