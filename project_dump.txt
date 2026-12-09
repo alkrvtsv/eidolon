@@ -396,11 +396,6 @@ public:
         windowHeight_ = height;
     }
 
-    void SetHostResolution(uint32_t width, uint32_t height) {
-        hostWidth_ = width;
-        hostHeight_ = height;
-    }
-
     void UpdateCursorPosition(const CursorPositionMessage& pos);
     void UpdateCursorShape(const CursorShapeMessage& shape, const uint8_t* rgbaData);
 
@@ -415,8 +410,6 @@ private:
     SDL_Window* window_{nullptr};
     uint32_t windowWidth_{1920};
     uint32_t windowHeight_{1080};
-    uint32_t hostWidth_{2560};
-    uint32_t hostHeight_{1440};
 
     bool mouseCaptured_{false};
     bool hostCursorVisible_{true};
@@ -430,6 +423,7 @@ private:
     static inline HHOOK keyboardHook_{nullptr};
     static inline InputHandler* instance_{nullptr};
 };
+
 ```
 
 11. *client/include/network/webrtc_client.h*
@@ -450,6 +444,14 @@ private:
 
 class WebRTCClient {
 public:
+    struct NetworkMetrics {
+        float bitrateMbps{0.0f};
+        float lossRatePct{0.0f};
+        uint64_t lostPacketsTotal{0};
+    };
+
+    using VideoCallback = std::function<void(const uint8_t*, size_t, uint64_t, const NetworkMetrics&)>;
+
     WebRTCClient();
     ~WebRTCClient() noexcept;
 
@@ -464,7 +466,7 @@ public:
     void SetSignalingSender(std::function<void(const std::string&)> callback) {
         signalingSend_ = std::move(callback);
     }
-    void SetVideoCallback(std::function<void(const uint8_t* data, size_t size, uint64_t timestampUs)> callback) {
+    void SetVideoCallback(VideoCallback callback) {
         videoCallback_ = std::move(callback);
     }
     void SetAudioCallback(std::function<void(const uint8_t* data, size_t size)> callback) {
@@ -481,16 +483,6 @@ public:
     }
 
     bool IsConnected() const { return connected_; }
-
-    float GetIncomingBitrateMbps() const noexcept {
-        return incomingBitrateMbps_.load(std::memory_order_relaxed);
-    }
-    float GetRecentLossRatePct() const noexcept {
-        return recentLossRatePct_.load(std::memory_order_relaxed);
-    }
-    uint64_t GetTotalLostPackets() const noexcept {
-        return lostPacketCount_.load(std::memory_order_relaxed);
-    }
 
 private:
     void OnRtpPacketReceived(const uint8_t* data, size_t size);
@@ -551,19 +543,15 @@ private:
     std::chrono::steady_clock::time_point lastIdrRequestTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
     static constexpr int64_t kIdrWaitSafetyMs = 2000;
-    std::atomic<uint64_t> lostPacketCount_{0};
+    NetworkMetrics networkMetrics_;
 
     uint32_t periodReceivedPackets_{0};
     uint32_t periodLostPackets_{0};
     std::chrono::steady_clock::time_point lastFeedbackTime_;
 
     size_t periodByteCount_{0};
-    std::chrono::steady_clock::time_point lastBitrateCalcTime_;
-    std::atomic<float> incomingBitrateMbps_{0.0f};
-    std::atomic<float> recentLossRatePct_{0.0f};
-
     std::function<void(const std::string&)> signalingSend_;
-    std::function<void(const uint8_t* data, size_t size, uint64_t timestampUs)> videoCallback_;
+    VideoCallback videoCallback_;
     std::function<void(const uint8_t* data, size_t size)> audioCallback_;
     std::function<void(const CursorShapeMessage&, const uint8_t*)> cursorShapeCallback_;
     std::function<void(const CursorPositionMessage&)> cursorPositionCallback_;
@@ -778,6 +766,9 @@ struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     uint64_t captureTimestampUs{0};
     uint64_t generation{0};
+    float frameIntervalMs{0.0f};
+    float frameJitterMs{0.0f};
+    WebRTCClient::NetworkMetrics networkMetrics;
 };
 
 static void EnableHighDPI() {
@@ -949,13 +940,8 @@ int main(int argc, char* argv[]) try {
         auto decodeEndTime = std::chrono::high_resolution_clock::now();
         metrics.decodeTimeMs = std::chrono::duration<float, std::milli>(decodeEndTime - decodeStartTime).count();
 
-        inputHandler.SetHostResolution(frame.width, frame.height);
         metrics.hostWidth = frame.width;
         metrics.hostHeight = frame.height;
-
-        metrics.bitrateMbps = client.GetIncomingBitrateMbps();
-        metrics.lossRatePct = client.GetRecentLossRatePct();
-        metrics.lostPacketsTotal = client.GetTotalLostPackets();
 
         auto t0 = std::chrono::high_resolution_clock::now();
         renderer.RenderFrame(frame, metrics);
@@ -999,7 +985,6 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint32_t> targetHeight{windowHeight};
 
     const float targetIntervalMs = 1000.0f / static_cast<float>(screenRefreshRate > 0 ? screenRefreshRate : 60);
-    auto lastPacketReceiveTime = std::chrono::steady_clock::now();
 
     auto requestDecoderReset = [&]() {
         recoveryGeneration.fetch_add(1, std::memory_order_release);
@@ -1117,6 +1102,11 @@ int main(int argc, char* argv[]) try {
 
             metrics.frameSizeKb = static_cast<float>(pkt.data.size()) / 1024.0f;
             metrics.videoQueueSize = videoQueue.Size();
+            metrics.frameIntervalMs = pkt.frameIntervalMs;
+            metrics.frameJitterMs = pkt.frameJitterMs;
+            metrics.bitrateMbps = pkt.networkMetrics.bitrateMbps;
+            metrics.lossRatePct = pkt.networkMetrics.lossRatePct;
+            metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
             decoder.Decode(pkt.data.data(), pkt.data.size(), true);
@@ -1157,18 +1147,24 @@ int main(int argc, char* argv[]) try {
 
     client.SetOnWaitingForIDRCallback(requestDecoderReset);
 
-    client.SetVideoCallback([&](const uint8_t* data, size_t size, uint64_t timestampUs) {
+    client.SetVideoCallback([&, lastPacketReceiveTime = std::chrono::steady_clock::time_point{},
+                             lastFrameGeneration = uint64_t{0}](const uint8_t* data, size_t size,
+                                 uint64_t timestampUs, const WebRTCClient::NetworkMetrics& networkMetrics) mutable {
         auto now = std::chrono::steady_clock::now();
-        float interval = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
-        lastPacketReceiveTime = now;
-        metrics.frameIntervalMs = interval;
-        metrics.frameJitterMs = std::abs(interval - targetIntervalMs);
         clientAssembledFrames.fetch_add(1, std::memory_order_relaxed);
         lastNetFrameReceiveMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count()), std::memory_order_relaxed);
 
         EncodedVideoPacket pkt;
         pkt.generation = recoveryGeneration.load(std::memory_order_acquire);
+        if (lastPacketReceiveTime != std::chrono::steady_clock::time_point{} &&
+            lastFrameGeneration == pkt.generation) {
+            pkt.frameIntervalMs = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
+            pkt.frameJitterMs = std::abs(pkt.frameIntervalMs - targetIntervalMs);
+        }
+        lastPacketReceiveTime = now;
+        lastFrameGeneration = pkt.generation;
+        pkt.networkMetrics = networkMetrics;
         pkt.data.assign(data, data + size);
         pkt.captureTimestampUs = timestampUs;
         if (videoQueue.Push(std::move(pkt))) {
@@ -1349,8 +1345,8 @@ bool SDLOpusPlayer::TryOpenDevice() {
         return false;
     }
 
-    deviceId_.store(newDeviceId, std::memory_order_release);
     SDL_PauseAudioDevice(newDeviceId, 0);
+    deviceId_.store(newDeviceId, std::memory_order_release);
     std::cout << "[Client] Audio device connected, playback started" << std::endl;
     return true;
 }
@@ -1397,6 +1393,7 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
     uint32_t bytesToWrite = static_cast<uint32_t>(samplesDecoded * kChannels * sizeof(float));
     return SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0;
 }
+
 ```
 
 16. *client/src/decoder/ffmpeg_d3d11va_decoder.cpp*
@@ -1994,7 +1991,6 @@ using json = nlohmann::json;
 
 WebRTCClient::WebRTCClient() {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
-    lastBitrateCalcTime_ = std::chrono::steady_clock::now();
 }
 
 WebRTCClient::~WebRTCClient() noexcept {
@@ -2117,13 +2113,15 @@ void WebRTCClient::CheckAndSendFeedback() {
 
     if (elapsedFeedbackMs >= 200) {
         uint32_t totalPackets = periodReceivedPackets_ + periodLostPackets_;
-        if (totalPackets > 0) {
-            recentLossRatePct_.store(
-                (static_cast<float>(periodLostPackets_) * 100.0f) / static_cast<float>(totalPackets),
-                std::memory_order_relaxed
-            );
+        networkMetrics_.lossRatePct = totalPackets > 0
+            ? (static_cast<float>(periodLostPackets_) * 100.0f) / static_cast<float>(totalPackets)
+            : 0.0f;
+        const float instantMbps = (static_cast<float>(periodByteCount_) * 8.0f)
+            / (static_cast<float>(elapsedFeedbackMs) * 1000.0f);
+        if (networkMetrics_.bitrateMbps <= 0.01f) {
+            networkMetrics_.bitrateMbps = instantMbps;
         } else {
-            recentLossRatePct_.store(0.0f, std::memory_order_relaxed);
+            networkMetrics_.bitrateMbps = networkMetrics_.bitrateMbps * 0.7f + instantMbps * 0.3f;
         }
 
         if (auto control = controlChannel_.load(); control && control->isOpen()) {
@@ -2142,23 +2140,8 @@ void WebRTCClient::CheckAndSendFeedback() {
 
         periodReceivedPackets_ = 0;
         periodLostPackets_ = 0;
-        lastFeedbackTime_ = now;
-    }
-
-    auto elapsedBitrateMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastBitrateCalcTime_).count();
-    if (elapsedBitrateMs >= 200) {
-        float instantMbps = (static_cast<float>(periodByteCount_ * 8)) / (static_cast<float>(elapsedBitrateMs) * 1000.0f);
-        float currentSmoothed = incomingBitrateMbps_.load(std::memory_order_relaxed);
-
-        if (currentSmoothed <= 0.01f) {
-            incomingBitrateMbps_.store(instantMbps, std::memory_order_relaxed);
-        } else {
-            float smoothed = (currentSmoothed * 0.7f) + (instantMbps * 0.3f);
-            incomingBitrateMbps_.store(smoothed, std::memory_order_relaxed);
-        }
-
         periodByteCount_ = 0;
-        lastBitrateCalcTime_ = now;
+        lastFeedbackTime_ = now;
     }
 }
 
@@ -2211,7 +2194,7 @@ void WebRTCClient::DrainReorderBuffer() {
 
             if (forceFlush) {
                 uint16_t lost = static_cast<uint16_t>(seq - nextExpectedSeq_);
-                lostPacketCount_ += lost;
+                networkMetrics_.lostPacketsTotal += lost;
                 periodLostPackets_ += lost;
                 isFrameCorrupted_ = true;
                 waitingForIDR_ = true;
@@ -2226,7 +2209,7 @@ void WebRTCClient::DrainReorderBuffer() {
 
                 std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets! Waiting for IDR. Expected seq: "
                           << nextExpectedSeq_ << ", advancing to: " << seq
-                          << " (Total lost: " << GetTotalLostPackets() << ")" << std::endl;
+                          << " (Total lost: " << networkMetrics_.lostPacketsTotal << ")" << std::endl;
 
                 auto idrElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime_).count();
                 if (idrElapsed >= 150) {
@@ -2288,7 +2271,7 @@ void WebRTCClient::DispatchAssembledFrame() {
 
         if (receivedSpsPps_ && videoCallback_) {
             uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
-            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs);
+            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
         }
     }
 
@@ -2413,12 +2396,11 @@ void WebRTCClient::CloseSession() noexcept {
     waitingForIDR_ = false;
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
-    lostPacketCount_ = 0;
+    networkMetrics_ = {};
     periodReceivedPackets_ = 0;
     periodLostPackets_ = 0;
     periodByteCount_ = 0;
-    incomingBitrateMbps_.store(0.0f, std::memory_order_relaxed);
-    recentLossRatePct_.store(0.0f, std::memory_order_relaxed);
+    lastFeedbackTime_ = std::chrono::steady_clock::now();
 
     CloseSessionTransport(std::move(videoTrack_));
     CloseSessionTransport(inputChannel_.exchange(nullptr));
@@ -3884,7 +3866,6 @@ private:
 #include <wrl/client.h>
 #include <memory>
 #include <array>
-#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 
@@ -3946,11 +3927,11 @@ private:
     int currentSlot_{0};
     int lastValidSlot_{-1};
 
-    std::atomic<uint32_t> currentBitrate_{0};
-    std::atomic<uint32_t> pendingBitrate_{0};
-    std::atomic<bool> hasPendingBitrate_{false};
+    uint32_t currentBitrate_{0};
+    uint32_t pendingBitrate_{0};
     std::function<void(const uint8_t*, size_t)> encodedCallback_;
 };
+
 ```
 
 33. *host/include/encoder/video_encoder.h*
@@ -4204,12 +4185,29 @@ private:
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <utility>
 #include <windows.h>
 #include <mmsystem.h>
 
 #pragma comment(lib, "winmm.lib")
 
 namespace {
+
+struct VideoRates {
+    uint32_t fps{60};
+    uint32_t bitrateBps{35'000'000};
+};
+
+void ConfigureEncoderRates(EncoderConfig& config, VideoRates rates) {
+    config.frameRateNum = rates.fps;
+    config.frameRateDen = 1;
+    config.bitRate = rates.bitrateBps;
+    config.maxBitRate = static_cast<uint32_t>(rates.bitrateBps * 1.25);
+    config.vbvBufferSize = static_cast<uint32_t>(rates.bitrateBps / rates.fps * 1.5);
+    config.enableIntraRefresh = true;
+    config.intraRefreshPeriod = rates.fps * 2;
+    config.intraRefreshDuration = rates.fps / 2;
+}
 
 std::atomic<bool> stopRequested{false};
 
@@ -4278,22 +4276,20 @@ int main() {
             return -1;
         }
 
-        std::atomic<uint32_t> sessionFps{60};
-        std::atomic<uint32_t> sessionBitrate{35'000'000};
-        std::atomic<int64_t> sessionMinIntervalUs{10000};
-        std::atomic<bool> reconfigureEncoderRequested{false};
+        std::atomic<VideoRates> desiredVideoRates{VideoRates{}};
+        int64_t sessionMinIntervalUs = 10000;
 
         EncoderConfig encConfig;
         encConfig.width = capturer.GetWidth();
         encConfig.height = capturer.GetHeight();
-        encConfig.frameRateNum = sessionFps.load();
-        encConfig.frameRateDen = 1;
-        encConfig.bitRate = sessionBitrate.load();
-        encConfig.maxBitRate = static_cast<uint32_t>(sessionBitrate.load() * 1.25);
-        encConfig.vbvBufferSize = static_cast<uint32_t>(sessionBitrate.load() / (encConfig.frameRateNum ? encConfig.frameRateNum : 120) * 1.5);
-        encConfig.enableIntraRefresh = true;
-        encConfig.intraRefreshPeriod = encConfig.frameRateNum * 2;
-        encConfig.intraRefreshDuration = encConfig.frameRateNum / 2;
+        ConfigureEncoderRates(encConfig, desiredVideoRates.load(std::memory_order_relaxed));
+
+        auto updateEncoderRates = [&](VideoRates rates) {
+            if (rates.fps != encConfig.frameRateNum) {
+                sessionMinIntervalUs = 1'000'000 / rates.fps;
+            }
+            ConfigureEncoderRates(encConfig, rates);
+        };
 
         NVENCEncoder encoder;
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
@@ -4326,7 +4322,8 @@ int main() {
             signaling.SendText(msg);
         });
 
-        std::atomic<bool> forceIDR{true};
+        bool forceIDR = true;
+        std::atomic<bool> cursorResendRequested{false};
         auto lastIdrRequestTime = std::chrono::steady_clock::now();
 
         streamer.SetControlCallback([&](ControlCommandType cmd) {
@@ -4334,8 +4331,7 @@ int main() {
                 auto now = std::chrono::steady_clock::now();
                 auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime).count();
                 if (elapsedMs >= 200) {
-                    forceIDR.store(true);
-                    capturer.ResendCursorState();
+                    cursorResendRequested.store(true, std::memory_order_relaxed);
                     lastIdrRequestTime = now;
                 }
             }
@@ -4348,17 +4344,15 @@ int main() {
             uint32_t targetFps = (cfg.refreshRate > 0) ? cfg.refreshRate : 60;
             targetFps = std::clamp(targetFps, 30u, 144u);
 
-            if (targetFps != sessionFps.load(std::memory_order_relaxed)) {
-                sessionFps.store(targetFps);
-                int64_t targetIntervalUs = static_cast<int64_t>(1'000'000.0 / targetFps);
-                sessionMinIntervalUs.store(targetIntervalUs);
-                reconfigureEncoderRequested.store(true);
-            }
+            auto rates = desiredVideoRates.load(std::memory_order_relaxed);
+            rates.fps = targetFps;
+            desiredVideoRates.store(rates, std::memory_order_relaxed);
         });
 
         streamer.SetBitrateChangeCallback([&](uint32_t newBitrate) {
-            sessionBitrate.store(newBitrate);
-            encoder.SetBitrate(newBitrate);
+            auto rates = desiredVideoRates.load(std::memory_order_relaxed);
+            rates.bitrateBps = newBitrate;
+            desiredVideoRates.store(rates, std::memory_order_relaxed);
         });
 
         streamer.SetInputCallback([&](const uint8_t* data, size_t size) {
@@ -4476,27 +4470,25 @@ int main() {
                 }
             }
             
-            if (reconfigureEncoderRequested.exchange(false)) {
-                uint32_t fps = sessionFps.load();
-                uint32_t bitrate = sessionBitrate.load();
-
-                encConfig.frameRateNum = fps;
-                encConfig.frameRateDen = 1;
-                encConfig.bitRate = bitrate;
-                encConfig.maxBitRate = static_cast<uint32_t>(bitrate * 1.25);
-                encConfig.vbvBufferSize = static_cast<uint32_t>(bitrate / (fps ? fps : 120) * 1.5);
-                encConfig.enableIntraRefresh = true;
-                encConfig.intraRefreshPeriod = fps * 2;
-                encConfig.intraRefreshDuration = fps / 2;
-
-                std::cout << "[Host] Soft Intra-Refresh WAN Pipeline: " << fps << " FPS, "
-                          << (bitrate / 1'000'000) << " Mbps (Duration: " 
+            const auto rates = desiredVideoRates.load(std::memory_order_relaxed);
+            if (rates.fps != encConfig.frameRateNum) {
+                updateEncoderRates(rates);
+                std::cout << "[Host] Soft Intra-Refresh WAN Pipeline: " << rates.fps << " FPS, "
+                          << (rates.bitrateBps / 1'000'000) << " Mbps (Duration: "
                           << encConfig.intraRefreshDuration << " frames)" << std::endl;
 
                 encoder.Shutdown();
                 encoder.Initialize(capturer.GetDevice(), encConfig);
                 converter.Shutdown();
                 converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight());
+                forceIDR = true;
+            } else if (rates.bitrateBps != encConfig.bitRate) {
+                updateEncoderRates(rates);
+                encoder.SetBitrate(rates.bitrateBps);
+            }
+
+            if (cursorResendRequested.exchange(false, std::memory_order_relaxed)) {
+                capturer.ResendCursorState();
                 forceIDR = true;
             }
 
@@ -4522,6 +4514,7 @@ int main() {
 
                 encConfig.width = capturer.GetWidth();
                 encConfig.height = capturer.GetHeight();
+                updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
                 encoder.Shutdown();
                 encoder.Initialize(capturer.GetDevice(), encConfig);
 
@@ -4534,7 +4527,7 @@ int main() {
             if (status == CaptureStatus::Success && capturedTexture) {
                 capturedFramesCount.fetch_add(1, std::memory_order_relaxed);
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
-                if (elapsedSinceLast.count() < sessionMinIntervalUs.load(std::memory_order_relaxed)) {
+                if (elapsedSinceLast.count() < sessionMinIntervalUs) {
                     capturedTexture->Release();
                     capturer.ReleaseFrame();
                     continue;
@@ -4553,7 +4546,7 @@ int main() {
                 capturer.ReleaseFrame();
 
                 if (converted) {
-                    bool needIDR = forceIDR.exchange(false);
+                    bool needIDR = std::exchange(forceIDR, false);
                     encoder.EncodeCurrentSlot(needIDR);
                     lastEncodeTime = now;
                 }
@@ -4563,7 +4556,7 @@ int main() {
                     auto nowUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
                     currentCaptureTimestampUs.store(nowUs, std::memory_order_relaxed);
 
-                    bool needIDR = forceIDR.exchange(false);
+                    bool needIDR = std::exchange(forceIDR, false);
                     encoder.EncodeLastValidSlot(needIDR);
                     lastEncodeTime = now;
                 }
@@ -5587,6 +5580,7 @@ bool D3D11VideoProcessorConverter::ConvertTo(ID3D11Texture2D* pInputTexture, ID3
 #include "encoder/nvenc_encoder.h"
 #include <iostream>
 #include <cstring>
+#include <utility>
 
 NVENCEncoder::NVENCEncoder() = default;
 
@@ -5746,9 +5740,8 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
         return false;
     }
 
-    currentBitrate_.store(config_.bitRate, std::memory_order_relaxed);
-    pendingBitrate_.store(0, std::memory_order_relaxed);
-    hasPendingBitrate_.store(false, std::memory_order_relaxed);
+    currentBitrate_ = config_.bitRate;
+    pendingBitrate_ = 0;
 
     D3D11_TEXTURE2D_DESC texDesc = {};
     texDesc.Width = config_.width;
@@ -5834,9 +5827,8 @@ void NVENCEncoder::Shutdown() noexcept {
     fenceValue_ = 0;
     lastValidSlot_ = -1;
     currentSlot_ = 0;
-    currentBitrate_.store(0, std::memory_order_relaxed);
-    pendingBitrate_.store(0, std::memory_order_relaxed);
-    hasPendingBitrate_.store(false, std::memory_order_relaxed);
+    currentBitrate_ = 0;
+    pendingBitrate_ = 0;
 }
 
 ID3D11Texture2D* NVENCEncoder::GetNextInputTexture() {
@@ -5847,17 +5839,13 @@ void NVENCEncoder::SetBitrate(uint32_t bitrateBps) {
     if (bitrateBps == 0) {
         return;
     }
-    pendingBitrate_.store(bitrateBps, std::memory_order_relaxed);
-    hasPendingBitrate_.store(true, std::memory_order_release);
+    pendingBitrate_ = bitrateBps;
 }
 
 void NVENCEncoder::DrainPendingCommands() {
-    if (!hasPendingBitrate_.load(std::memory_order_acquire)) {
-        return;
+    if (const auto bitrate = std::exchange(pendingBitrate_, 0); bitrate != 0) {
+        ApplyBitrateChange(bitrate);
     }
-    uint32_t newBitrate = pendingBitrate_.load(std::memory_order_relaxed);
-    hasPendingBitrate_.store(false, std::memory_order_release);
-    ApplyBitrateChange(newBitrate);
 }
 
 void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
@@ -5865,7 +5853,7 @@ void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
         return;
     }
 
-    if (bitrateBps == currentBitrate_.load(std::memory_order_relaxed)) {
+    if (bitrateBps == currentBitrate_) {
         return;
     }
 
@@ -5887,7 +5875,7 @@ void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
 
     NVENCSTATUS status = nvApi_->nvEncReconfigureEncoder(encoder_, &reconfigParams);
     if (status == NV_ENC_SUCCESS) {
-        currentBitrate_.store(bitrateBps, std::memory_order_relaxed);
+        currentBitrate_ = bitrateBps;
         std::cout << "[NVENC] Dynamically reconfigured Bitrate to: " << (bitrateBps / 1000) << " kbps" << std::endl;
     } else {
         std::cerr << "[NVENC ERROR] nvEncReconfigureEncoder failed: " << status << std::endl;
@@ -5981,6 +5969,7 @@ bool NVENCEncoder::EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) {
 
     return EncodeCurrentSlot(forceIDR);
 }
+
 ```
 
 43. *host/src/input/windows_input_injector.cpp*

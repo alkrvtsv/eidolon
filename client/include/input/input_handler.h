@@ -30,11 +30,6 @@ public:
         windowHeight_ = height;
     }
 
-    void SetHostResolution(uint32_t width, uint32_t height) {
-        hostWidth_ = width;
-        hostHeight_ = height;
-    }
-
     void UpdateCursorPosition(const CursorPositionMessage& pos);
     void UpdateCursorShape(const CursorShapeMessage& shape, const uint8_t* rgbaData);
 
@@ -49,8 +44,6 @@ private:
     SDL_Window* window_{nullptr};
     uint32_t windowWidth_{1920};
     uint32_t windowHeight_{1080};
-    uint32_t hostWidth_{2560};
-    uint32_t hostHeight_{1440};
 
     bool mouseCaptured_{false};
     bool hostCursorVisible_{true};

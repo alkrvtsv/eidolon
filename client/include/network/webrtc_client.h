@@ -14,6 +14,14 @@
 
 class WebRTCClient {
 public:
+    struct NetworkMetrics {
+        float bitrateMbps{0.0f};
+        float lossRatePct{0.0f};
+        uint64_t lostPacketsTotal{0};
+    };
+
+    using VideoCallback = std::function<void(const uint8_t*, size_t, uint64_t, const NetworkMetrics&)>;
+
     WebRTCClient();
     ~WebRTCClient() noexcept;
 
@@ -28,7 +36,7 @@ public:
     void SetSignalingSender(std::function<void(const std::string&)> callback) {
         signalingSend_ = std::move(callback);
     }
-    void SetVideoCallback(std::function<void(const uint8_t* data, size_t size, uint64_t timestampUs)> callback) {
+    void SetVideoCallback(VideoCallback callback) {
         videoCallback_ = std::move(callback);
     }
     void SetAudioCallback(std::function<void(const uint8_t* data, size_t size)> callback) {
@@ -45,16 +53,6 @@ public:
     }
 
     bool IsConnected() const { return connected_; }
-
-    float GetIncomingBitrateMbps() const noexcept {
-        return incomingBitrateMbps_.load(std::memory_order_relaxed);
-    }
-    float GetRecentLossRatePct() const noexcept {
-        return recentLossRatePct_.load(std::memory_order_relaxed);
-    }
-    uint64_t GetTotalLostPackets() const noexcept {
-        return lostPacketCount_.load(std::memory_order_relaxed);
-    }
 
 private:
     void OnRtpPacketReceived(const uint8_t* data, size_t size);
@@ -115,19 +113,15 @@ private:
     std::chrono::steady_clock::time_point lastIdrRequestTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
     static constexpr int64_t kIdrWaitSafetyMs = 2000;
-    std::atomic<uint64_t> lostPacketCount_{0};
+    NetworkMetrics networkMetrics_;
 
     uint32_t periodReceivedPackets_{0};
     uint32_t periodLostPackets_{0};
     std::chrono::steady_clock::time_point lastFeedbackTime_;
 
     size_t periodByteCount_{0};
-    std::chrono::steady_clock::time_point lastBitrateCalcTime_;
-    std::atomic<float> incomingBitrateMbps_{0.0f};
-    std::atomic<float> recentLossRatePct_{0.0f};
-
     std::function<void(const std::string&)> signalingSend_;
-    std::function<void(const uint8_t* data, size_t size, uint64_t timestampUs)> videoCallback_;
+    VideoCallback videoCallback_;
     std::function<void(const uint8_t* data, size_t size)> audioCallback_;
     std::function<void(const CursorShapeMessage&, const uint8_t*)> cursorShapeCallback_;
     std::function<void(const CursorPositionMessage&)> cursorPositionCallback_;

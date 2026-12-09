@@ -13,12 +13,29 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <utility>
 #include <windows.h>
 #include <mmsystem.h>
 
 #pragma comment(lib, "winmm.lib")
 
 namespace {
+
+struct VideoRates {
+    uint32_t fps{60};
+    uint32_t bitrateBps{35'000'000};
+};
+
+void ConfigureEncoderRates(EncoderConfig& config, VideoRates rates) {
+    config.frameRateNum = rates.fps;
+    config.frameRateDen = 1;
+    config.bitRate = rates.bitrateBps;
+    config.maxBitRate = static_cast<uint32_t>(rates.bitrateBps * 1.25);
+    config.vbvBufferSize = static_cast<uint32_t>(rates.bitrateBps / rates.fps * 1.5);
+    config.enableIntraRefresh = true;
+    config.intraRefreshPeriod = rates.fps * 2;
+    config.intraRefreshDuration = rates.fps / 2;
+}
 
 std::atomic<bool> stopRequested{false};
 
@@ -87,22 +104,20 @@ int main() {
             return -1;
         }
 
-        std::atomic<uint32_t> sessionFps{60};
-        std::atomic<uint32_t> sessionBitrate{35'000'000};
-        std::atomic<int64_t> sessionMinIntervalUs{10000};
-        std::atomic<bool> reconfigureEncoderRequested{false};
+        std::atomic<VideoRates> desiredVideoRates{VideoRates{}};
+        int64_t sessionMinIntervalUs = 10000;
 
         EncoderConfig encConfig;
         encConfig.width = capturer.GetWidth();
         encConfig.height = capturer.GetHeight();
-        encConfig.frameRateNum = sessionFps.load();
-        encConfig.frameRateDen = 1;
-        encConfig.bitRate = sessionBitrate.load();
-        encConfig.maxBitRate = static_cast<uint32_t>(sessionBitrate.load() * 1.25);
-        encConfig.vbvBufferSize = static_cast<uint32_t>(sessionBitrate.load() / (encConfig.frameRateNum ? encConfig.frameRateNum : 120) * 1.5);
-        encConfig.enableIntraRefresh = true;
-        encConfig.intraRefreshPeriod = encConfig.frameRateNum * 2;
-        encConfig.intraRefreshDuration = encConfig.frameRateNum / 2;
+        ConfigureEncoderRates(encConfig, desiredVideoRates.load(std::memory_order_relaxed));
+
+        auto updateEncoderRates = [&](VideoRates rates) {
+            if (rates.fps != encConfig.frameRateNum) {
+                sessionMinIntervalUs = 1'000'000 / rates.fps;
+            }
+            ConfigureEncoderRates(encConfig, rates);
+        };
 
         NVENCEncoder encoder;
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
@@ -135,7 +150,8 @@ int main() {
             signaling.SendText(msg);
         });
 
-        std::atomic<bool> forceIDR{true};
+        bool forceIDR = true;
+        std::atomic<bool> cursorResendRequested{false};
         auto lastIdrRequestTime = std::chrono::steady_clock::now();
 
         streamer.SetControlCallback([&](ControlCommandType cmd) {
@@ -143,8 +159,7 @@ int main() {
                 auto now = std::chrono::steady_clock::now();
                 auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime).count();
                 if (elapsedMs >= 200) {
-                    forceIDR.store(true);
-                    capturer.ResendCursorState();
+                    cursorResendRequested.store(true, std::memory_order_relaxed);
                     lastIdrRequestTime = now;
                 }
             }
@@ -157,17 +172,15 @@ int main() {
             uint32_t targetFps = (cfg.refreshRate > 0) ? cfg.refreshRate : 60;
             targetFps = std::clamp(targetFps, 30u, 144u);
 
-            if (targetFps != sessionFps.load(std::memory_order_relaxed)) {
-                sessionFps.store(targetFps);
-                int64_t targetIntervalUs = static_cast<int64_t>(1'000'000.0 / targetFps);
-                sessionMinIntervalUs.store(targetIntervalUs);
-                reconfigureEncoderRequested.store(true);
-            }
+            auto rates = desiredVideoRates.load(std::memory_order_relaxed);
+            rates.fps = targetFps;
+            desiredVideoRates.store(rates, std::memory_order_relaxed);
         });
 
         streamer.SetBitrateChangeCallback([&](uint32_t newBitrate) {
-            sessionBitrate.store(newBitrate);
-            encoder.SetBitrate(newBitrate);
+            auto rates = desiredVideoRates.load(std::memory_order_relaxed);
+            rates.bitrateBps = newBitrate;
+            desiredVideoRates.store(rates, std::memory_order_relaxed);
         });
 
         streamer.SetInputCallback([&](const uint8_t* data, size_t size) {
@@ -285,27 +298,25 @@ int main() {
                 }
             }
             
-            if (reconfigureEncoderRequested.exchange(false)) {
-                uint32_t fps = sessionFps.load();
-                uint32_t bitrate = sessionBitrate.load();
-
-                encConfig.frameRateNum = fps;
-                encConfig.frameRateDen = 1;
-                encConfig.bitRate = bitrate;
-                encConfig.maxBitRate = static_cast<uint32_t>(bitrate * 1.25);
-                encConfig.vbvBufferSize = static_cast<uint32_t>(bitrate / (fps ? fps : 120) * 1.5);
-                encConfig.enableIntraRefresh = true;
-                encConfig.intraRefreshPeriod = fps * 2;
-                encConfig.intraRefreshDuration = fps / 2;
-
-                std::cout << "[Host] Soft Intra-Refresh WAN Pipeline: " << fps << " FPS, "
-                          << (bitrate / 1'000'000) << " Mbps (Duration: " 
+            const auto rates = desiredVideoRates.load(std::memory_order_relaxed);
+            if (rates.fps != encConfig.frameRateNum) {
+                updateEncoderRates(rates);
+                std::cout << "[Host] Soft Intra-Refresh WAN Pipeline: " << rates.fps << " FPS, "
+                          << (rates.bitrateBps / 1'000'000) << " Mbps (Duration: "
                           << encConfig.intraRefreshDuration << " frames)" << std::endl;
 
                 encoder.Shutdown();
                 encoder.Initialize(capturer.GetDevice(), encConfig);
                 converter.Shutdown();
                 converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight());
+                forceIDR = true;
+            } else if (rates.bitrateBps != encConfig.bitRate) {
+                updateEncoderRates(rates);
+                encoder.SetBitrate(rates.bitrateBps);
+            }
+
+            if (cursorResendRequested.exchange(false, std::memory_order_relaxed)) {
+                capturer.ResendCursorState();
                 forceIDR = true;
             }
 
@@ -331,6 +342,7 @@ int main() {
 
                 encConfig.width = capturer.GetWidth();
                 encConfig.height = capturer.GetHeight();
+                updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
                 encoder.Shutdown();
                 encoder.Initialize(capturer.GetDevice(), encConfig);
 
@@ -343,7 +355,7 @@ int main() {
             if (status == CaptureStatus::Success && capturedTexture) {
                 capturedFramesCount.fetch_add(1, std::memory_order_relaxed);
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
-                if (elapsedSinceLast.count() < sessionMinIntervalUs.load(std::memory_order_relaxed)) {
+                if (elapsedSinceLast.count() < sessionMinIntervalUs) {
                     capturedTexture->Release();
                     capturer.ReleaseFrame();
                     continue;
@@ -362,7 +374,7 @@ int main() {
                 capturer.ReleaseFrame();
 
                 if (converted) {
-                    bool needIDR = forceIDR.exchange(false);
+                    bool needIDR = std::exchange(forceIDR, false);
                     encoder.EncodeCurrentSlot(needIDR);
                     lastEncodeTime = now;
                 }
@@ -372,7 +384,7 @@ int main() {
                     auto nowUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
                     currentCaptureTimestampUs.store(nowUs, std::memory_order_relaxed);
 
-                    bool needIDR = forceIDR.exchange(false);
+                    bool needIDR = std::exchange(forceIDR, false);
                     encoder.EncodeLastValidSlot(needIDR);
                     lastEncodeTime = now;
                 }

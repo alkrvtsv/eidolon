@@ -52,8 +52,8 @@ bool SDLOpusPlayer::TryOpenDevice() {
         return false;
     }
 
-    deviceId_.store(newDeviceId, std::memory_order_release);
     SDL_PauseAudioDevice(newDeviceId, 0);
+    deviceId_.store(newDeviceId, std::memory_order_release);
     std::cout << "[Client] Audio device connected, playback started" << std::endl;
     return true;
 }

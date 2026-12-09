@@ -8,7 +8,6 @@
 #include <wrl/client.h>
 #include <memory>
 #include <array>
-#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 
@@ -70,8 +69,7 @@ private:
     int currentSlot_{0};
     int lastValidSlot_{-1};
 
-    std::atomic<uint32_t> currentBitrate_{0};
-    std::atomic<uint32_t> pendingBitrate_{0};
-    std::atomic<bool> hasPendingBitrate_{false};
+    uint32_t currentBitrate_{0};
+    uint32_t pendingBitrate_{0};
     std::function<void(const uint8_t*, size_t)> encodedCallback_;
 };

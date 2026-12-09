@@ -1,6 +1,7 @@
 #include "encoder/nvenc_encoder.h"
 #include <iostream>
 #include <cstring>
+#include <utility>
 
 NVENCEncoder::NVENCEncoder() = default;
 
@@ -160,9 +161,8 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
         return false;
     }
 
-    currentBitrate_.store(config_.bitRate, std::memory_order_relaxed);
-    pendingBitrate_.store(0, std::memory_order_relaxed);
-    hasPendingBitrate_.store(false, std::memory_order_relaxed);
+    currentBitrate_ = config_.bitRate;
+    pendingBitrate_ = 0;
 
     D3D11_TEXTURE2D_DESC texDesc = {};
     texDesc.Width = config_.width;
@@ -248,9 +248,8 @@ void NVENCEncoder::Shutdown() noexcept {
     fenceValue_ = 0;
     lastValidSlot_ = -1;
     currentSlot_ = 0;
-    currentBitrate_.store(0, std::memory_order_relaxed);
-    pendingBitrate_.store(0, std::memory_order_relaxed);
-    hasPendingBitrate_.store(false, std::memory_order_relaxed);
+    currentBitrate_ = 0;
+    pendingBitrate_ = 0;
 }
 
 ID3D11Texture2D* NVENCEncoder::GetNextInputTexture() {
@@ -261,17 +260,13 @@ void NVENCEncoder::SetBitrate(uint32_t bitrateBps) {
     if (bitrateBps == 0) {
         return;
     }
-    pendingBitrate_.store(bitrateBps, std::memory_order_relaxed);
-    hasPendingBitrate_.store(true, std::memory_order_release);
+    pendingBitrate_ = bitrateBps;
 }
 
 void NVENCEncoder::DrainPendingCommands() {
-    if (!hasPendingBitrate_.load(std::memory_order_acquire)) {
-        return;
+    if (const auto bitrate = std::exchange(pendingBitrate_, 0); bitrate != 0) {
+        ApplyBitrateChange(bitrate);
     }
-    uint32_t newBitrate = pendingBitrate_.load(std::memory_order_relaxed);
-    hasPendingBitrate_.store(false, std::memory_order_release);
-    ApplyBitrateChange(newBitrate);
 }
 
 void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
@@ -279,7 +274,7 @@ void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
         return;
     }
 
-    if (bitrateBps == currentBitrate_.load(std::memory_order_relaxed)) {
+    if (bitrateBps == currentBitrate_) {
         return;
     }
 
@@ -301,7 +296,7 @@ void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
 
     NVENCSTATUS status = nvApi_->nvEncReconfigureEncoder(encoder_, &reconfigParams);
     if (status == NV_ENC_SUCCESS) {
-        currentBitrate_.store(bitrateBps, std::memory_order_relaxed);
+        currentBitrate_ = bitrateBps;
         std::cout << "[NVENC] Dynamically reconfigured Bitrate to: " << (bitrateBps / 1000) << " kbps" << std::endl;
     } else {
         std::cerr << "[NVENC ERROR] nvEncReconfigureEncoder failed: " << status << std::endl;

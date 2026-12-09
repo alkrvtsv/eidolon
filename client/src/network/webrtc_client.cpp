@@ -7,7 +7,6 @@ using json = nlohmann::json;
 
 WebRTCClient::WebRTCClient() {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
-    lastBitrateCalcTime_ = std::chrono::steady_clock::now();
 }
 
 WebRTCClient::~WebRTCClient() noexcept {
@@ -130,13 +129,15 @@ void WebRTCClient::CheckAndSendFeedback() {
 
     if (elapsedFeedbackMs >= 200) {
         uint32_t totalPackets = periodReceivedPackets_ + periodLostPackets_;
-        if (totalPackets > 0) {
-            recentLossRatePct_.store(
-                (static_cast<float>(periodLostPackets_) * 100.0f) / static_cast<float>(totalPackets),
-                std::memory_order_relaxed
-            );
+        networkMetrics_.lossRatePct = totalPackets > 0
+            ? (static_cast<float>(periodLostPackets_) * 100.0f) / static_cast<float>(totalPackets)
+            : 0.0f;
+        const float instantMbps = (static_cast<float>(periodByteCount_) * 8.0f)
+            / (static_cast<float>(elapsedFeedbackMs) * 1000.0f);
+        if (networkMetrics_.bitrateMbps <= 0.01f) {
+            networkMetrics_.bitrateMbps = instantMbps;
         } else {
-            recentLossRatePct_.store(0.0f, std::memory_order_relaxed);
+            networkMetrics_.bitrateMbps = networkMetrics_.bitrateMbps * 0.7f + instantMbps * 0.3f;
         }
 
         if (auto control = controlChannel_.load(); control && control->isOpen()) {
@@ -155,23 +156,8 @@ void WebRTCClient::CheckAndSendFeedback() {
 
         periodReceivedPackets_ = 0;
         periodLostPackets_ = 0;
-        lastFeedbackTime_ = now;
-    }
-
-    auto elapsedBitrateMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastBitrateCalcTime_).count();
-    if (elapsedBitrateMs >= 200) {
-        float instantMbps = (static_cast<float>(periodByteCount_ * 8)) / (static_cast<float>(elapsedBitrateMs) * 1000.0f);
-        float currentSmoothed = incomingBitrateMbps_.load(std::memory_order_relaxed);
-
-        if (currentSmoothed <= 0.01f) {
-            incomingBitrateMbps_.store(instantMbps, std::memory_order_relaxed);
-        } else {
-            float smoothed = (currentSmoothed * 0.7f) + (instantMbps * 0.3f);
-            incomingBitrateMbps_.store(smoothed, std::memory_order_relaxed);
-        }
-
         periodByteCount_ = 0;
-        lastBitrateCalcTime_ = now;
+        lastFeedbackTime_ = now;
     }
 }
 
@@ -224,7 +210,7 @@ void WebRTCClient::DrainReorderBuffer() {
 
             if (forceFlush) {
                 uint16_t lost = static_cast<uint16_t>(seq - nextExpectedSeq_);
-                lostPacketCount_ += lost;
+                networkMetrics_.lostPacketsTotal += lost;
                 periodLostPackets_ += lost;
                 isFrameCorrupted_ = true;
                 waitingForIDR_ = true;
@@ -239,7 +225,7 @@ void WebRTCClient::DrainReorderBuffer() {
 
                 std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets! Waiting for IDR. Expected seq: "
                           << nextExpectedSeq_ << ", advancing to: " << seq
-                          << " (Total lost: " << GetTotalLostPackets() << ")" << std::endl;
+                          << " (Total lost: " << networkMetrics_.lostPacketsTotal << ")" << std::endl;
 
                 auto idrElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime_).count();
                 if (idrElapsed >= 150) {
@@ -301,7 +287,7 @@ void WebRTCClient::DispatchAssembledFrame() {
 
         if (receivedSpsPps_ && videoCallback_) {
             uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
-            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs);
+            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
         }
     }
 
@@ -426,12 +412,11 @@ void WebRTCClient::CloseSession() noexcept {
     waitingForIDR_ = false;
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
-    lostPacketCount_ = 0;
+    networkMetrics_ = {};
     periodReceivedPackets_ = 0;
     periodLostPackets_ = 0;
     periodByteCount_ = 0;
-    incomingBitrateMbps_.store(0.0f, std::memory_order_relaxed);
-    recentLossRatePct_.store(0.0f, std::memory_order_relaxed);
+    lastFeedbackTime_ = std::chrono::steady_clock::now();
 
     CloseSessionTransport(std::move(videoTrack_));
     CloseSessionTransport(inputChannel_.exchange(nullptr));

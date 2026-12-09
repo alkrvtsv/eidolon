@@ -28,6 +28,9 @@ struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     uint64_t captureTimestampUs{0};
     uint64_t generation{0};
+    float frameIntervalMs{0.0f};
+    float frameJitterMs{0.0f};
+    WebRTCClient::NetworkMetrics networkMetrics;
 };
 
 static void EnableHighDPI() {
@@ -199,13 +202,8 @@ int main(int argc, char* argv[]) try {
         auto decodeEndTime = std::chrono::high_resolution_clock::now();
         metrics.decodeTimeMs = std::chrono::duration<float, std::milli>(decodeEndTime - decodeStartTime).count();
 
-        inputHandler.SetHostResolution(frame.width, frame.height);
         metrics.hostWidth = frame.width;
         metrics.hostHeight = frame.height;
-
-        metrics.bitrateMbps = client.GetIncomingBitrateMbps();
-        metrics.lossRatePct = client.GetRecentLossRatePct();
-        metrics.lostPacketsTotal = client.GetTotalLostPackets();
 
         auto t0 = std::chrono::high_resolution_clock::now();
         renderer.RenderFrame(frame, metrics);
@@ -249,7 +247,6 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint32_t> targetHeight{windowHeight};
 
     const float targetIntervalMs = 1000.0f / static_cast<float>(screenRefreshRate > 0 ? screenRefreshRate : 60);
-    auto lastPacketReceiveTime = std::chrono::steady_clock::now();
 
     auto requestDecoderReset = [&]() {
         recoveryGeneration.fetch_add(1, std::memory_order_release);
@@ -367,6 +364,11 @@ int main(int argc, char* argv[]) try {
 
             metrics.frameSizeKb = static_cast<float>(pkt.data.size()) / 1024.0f;
             metrics.videoQueueSize = videoQueue.Size();
+            metrics.frameIntervalMs = pkt.frameIntervalMs;
+            metrics.frameJitterMs = pkt.frameJitterMs;
+            metrics.bitrateMbps = pkt.networkMetrics.bitrateMbps;
+            metrics.lossRatePct = pkt.networkMetrics.lossRatePct;
+            metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
             decoder.Decode(pkt.data.data(), pkt.data.size(), true);
@@ -407,18 +409,24 @@ int main(int argc, char* argv[]) try {
 
     client.SetOnWaitingForIDRCallback(requestDecoderReset);
 
-    client.SetVideoCallback([&](const uint8_t* data, size_t size, uint64_t timestampUs) {
+    client.SetVideoCallback([&, lastPacketReceiveTime = std::chrono::steady_clock::time_point{},
+                             lastFrameGeneration = uint64_t{0}](const uint8_t* data, size_t size,
+                                 uint64_t timestampUs, const WebRTCClient::NetworkMetrics& networkMetrics) mutable {
         auto now = std::chrono::steady_clock::now();
-        float interval = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
-        lastPacketReceiveTime = now;
-        metrics.frameIntervalMs = interval;
-        metrics.frameJitterMs = std::abs(interval - targetIntervalMs);
         clientAssembledFrames.fetch_add(1, std::memory_order_relaxed);
         lastNetFrameReceiveMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count()), std::memory_order_relaxed);
 
         EncodedVideoPacket pkt;
         pkt.generation = recoveryGeneration.load(std::memory_order_acquire);
+        if (lastPacketReceiveTime != std::chrono::steady_clock::time_point{} &&
+            lastFrameGeneration == pkt.generation) {
+            pkt.frameIntervalMs = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
+            pkt.frameJitterMs = std::abs(pkt.frameIntervalMs - targetIntervalMs);
+        }
+        lastPacketReceiveTime = now;
+        lastFrameGeneration = pkt.generation;
+        pkt.networkMetrics = networkMetrics;
         pkt.data.assign(data, data + size);
         pkt.captureTimestampUs = timestampUs;
         if (videoQueue.Push(std::move(pkt))) {
