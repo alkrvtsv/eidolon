@@ -145,6 +145,11 @@ int main() {
         signaling.SetOnMessageCallback([&](const std::string& msg) {
             streamer.ProcessSignalingMessage(msg);
         });
+        signaling.SetOnStateChangeCallback([&](bool connected) {
+            if (!connected) {
+                streamer.OnSignalingDisconnected();
+            }
+        });
 
         streamer.SetSignalingSender([&](const std::string& msg) {
             signaling.SendText(msg);
@@ -188,28 +193,28 @@ int main() {
             const std::span bytes(data, size);
             switch (static_cast<MessageType>(bytes.front())) {
             case MessageType::InputMouseAbsolute:
-                if (const auto msg = ReadPackedMessage<MouseAbsoluteMessage>(bytes)) {
+                if (const auto msg = ReadProtocolMessage<MouseAbsoluteMessage>(bytes)) {
                     inputInjector.InjectMouseAbsolute(msg->x, msg->y);
                 }
                 break;
             case MessageType::InputMouseRelative:
-                if (const auto msg = ReadPackedMessage<MouseRelativeMessage>(bytes)) {
+                if (const auto msg = ReadProtocolMessage<MouseRelativeMessage>(bytes)) {
                     inputInjector.InjectMouseRelative(msg->deltaX, msg->deltaY);
                 }
                 break;
             case MessageType::InputMouseButton:
-                if (const auto msg = ReadPackedMessage<MouseButtonMessage>(bytes);
+                if (const auto msg = ReadProtocolMessage<MouseButtonMessage>(bytes);
                     msg && msg->button >= 1 && msg->button <= 5 && msg->pressed <= 1) {
                     inputInjector.InjectMouseButton(msg->button, msg->pressed != 0);
                 }
                 break;
             case MessageType::InputMouseWheel:
-                if (const auto msg = ReadPackedMessage<MouseWheelMessage>(bytes)) {
+                if (const auto msg = ReadProtocolMessage<MouseWheelMessage>(bytes)) {
                     inputInjector.InjectMouseWheel(msg->deltaX, msg->deltaY);
                 }
                 break;
             case MessageType::InputKeyboard:
-                if (const auto msg = ReadPackedMessage<KeyboardMessage>(bytes);
+                if (const auto msg = ReadProtocolMessage<KeyboardMessage>(bytes);
                     msg && msg->vkCode >= 1 && msg->vkCode <= 254 && msg->pressed <= 1) {
                     inputInjector.InjectKeyboard(msg->vkCode, msg->pressed != 0);
                 }

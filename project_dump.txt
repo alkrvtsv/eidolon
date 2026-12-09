@@ -32,12 +32,14 @@ eidolon/
 │           └── d3d11_renderer.cpp
 ├── common
 │   ├── CMakeLists.txt
-│   └── include
-│       ├── mmcss.h
-│       ├── protocol.h
-│       ├── session_execution.h
-│       ├── signaling_message.h
-│       └── spsc_queue.h
+│   ├── include
+│   │   ├── mmcss.h
+│   │   ├── protocol.h
+│   │   ├── session_execution.h
+│   │   ├── signaling_message.h
+│   │   └── spsc_queue.h
+│   └── tests
+│       └── protocol_format.cpp
 ├── host
 │   ├── CMakeLists.txt
 │   ├── include
@@ -409,6 +411,12 @@ public:
     void ReleaseAllKeys();
 
 private:
+    template <typename Message>
+    void SendInput(const Message& message) {
+        const auto bytes = WriteProtocolMessage(message);
+        inputCallback_(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    }
+
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
 
     SDL_Window* window_{nullptr};
@@ -463,6 +471,7 @@ public:
     void Shutdown() noexcept;
 
     void ProcessSignalingMessage(const std::string& msg);
+    void OnSignalingDisconnected();
     void SendInputData(const uint8_t* data, size_t size);
     void SendClientConfig(const ClientConfigMessage& config);
     void NotifyFrameDropped();
@@ -526,6 +535,8 @@ private:
     std::atomic<bool> connected_{false};
     bool hasRemoteDescription_{false};
     bool restartRequested_{false};
+    bool signalingClosed_{false};
+    std::string signalingSessionId_;
     std::vector<rtc::Candidate> pendingCandidates_;
 
     ClientConfigMessage pendingConfig_{};
@@ -746,6 +757,7 @@ public:
 #include "protocol.h"
 #include "mmcss.h"
 #include "spsc_queue.h"
+#include "signaling_message.h"
 #include "decoder/ffmpeg_d3d11va_decoder.h"
 #include "renderer/d3d11_renderer.h"
 #include "audio/sdl_opus_player.h"
@@ -753,7 +765,6 @@ public:
 #include "network/webrtc_client.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
-#include <nlohmann/json.hpp>
 #include <rtc/rtc.hpp>
 #include <iostream>
 #include <fstream>
@@ -766,8 +777,6 @@ public:
 #include <chrono>
 #include <cmath>
 #include <windows.h>
-
-using json = nlohmann::json;
 
 struct EncodedVideoPacket {
     std::vector<uint8_t> data;
@@ -1202,8 +1211,7 @@ int main(int argc, char* argv[]) try {
 
     ws.onOpen(SessionGate::Guard(signalingCallbacks, [&]() {
         std::cout << "[Client WS] Connected, registering as client..." << std::endl;
-        json reg = { {"type", "register"}, {"role", "client"} };
-        ws.send(reg.dump());
+        ws.send(MakeSignalingRegistration("client").dump());
     }));
 
     ws.onMessage(SessionGate::Guard(signalingCallbacks, [&](std::variant<rtc::binary, std::string> data) {
@@ -1215,6 +1223,12 @@ int main(int argc, char* argv[]) try {
                    bin && !bin->empty() && bin->size() <= limit) {
             client.ProcessSignalingMessage(std::string(reinterpret_cast<const char*>(bin->data()), bin->size()));
         }
+    }));
+    ws.onClosed(SessionGate::Guard(signalingCallbacks, [&]() {
+        client.OnSignalingDisconnected();
+    }));
+    ws.onError(SessionGate::Guard(signalingCallbacks, [&](const std::string&) {
+        client.OnSignalingDisconnected();
     }));
 
     client.SetSignalingSender([&](const std::string& msg) {
@@ -1664,7 +1678,7 @@ void InputHandler::ReleaseAllKeys() {
         msg.type = MessageType::InputKeyboard;
         msg.vkCode = vk;
         msg.pressed = 0;
-        inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+        SendInput(msg);
     }
     pressedKeys_.clear();
 
@@ -1673,7 +1687,7 @@ void InputHandler::ReleaseAllKeys() {
         msg.type = MessageType::InputMouseButton;
         msg.button = btn;
         msg.pressed = 0;
-        inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+        SendInput(msg);
     }
     pressedMouseButtons_.clear();
 }
@@ -1779,7 +1793,7 @@ LRESULT CALLBACK InputHandler::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
                 msg.type = MessageType::InputKeyboard;
                 msg.vkCode = vk;
                 msg.pressed = isDown ? 1 : 0;
-                instance_->inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                instance_->SendInput(msg);
             }
             return 1;
         }
@@ -1924,7 +1938,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             msg.type = MessageType::InputMouseButton;
             msg.button = event.button.button;
             msg.pressed = 1;
-            inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+            SendInput(msg);
         }
     } else if (event.type == SDL_MOUSEBUTTONUP) {
         pressedMouseButtons_.erase(event.button.button);
@@ -1934,7 +1948,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             msg.type = MessageType::InputMouseButton;
             msg.button = event.button.button;
             msg.pressed = 0;
-            inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+            SendInput(msg);
         }
     } else if (event.type == SDL_MOUSEMOTION) {
         if (mouseCaptured_ && inputCallback_) {
@@ -1946,14 +1960,14 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
                 msg.type = MessageType::InputMouseAbsolute;
                 msg.x = static_cast<uint16_t>((static_cast<uint64_t>(clampedX) * 65535) / windowWidth_);
                 msg.y = static_cast<uint16_t>((static_cast<uint64_t>(clampedY) * 65535) / windowHeight_);
-                inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                SendInput(msg);
             } else {
                 if (event.motion.xrel != 0 || event.motion.yrel != 0) {
                     MouseRelativeMessage msg;
                     msg.type = MessageType::InputMouseRelative;
                     msg.deltaX = event.motion.xrel;
                     msg.deltaY = event.motion.yrel;
-                    inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                    SendInput(msg);
                 }
             }
         }
@@ -1963,7 +1977,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             msg.type = MessageType::InputMouseWheel;
             msg.deltaX = event.wheel.x;
             msg.deltaY = event.wheel.y;
-            inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+            SendInput(msg);
         }
     } else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) {
         if (event.type == SDL_KEYDOWN) {
@@ -1990,11 +2004,12 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
                 msg.type = MessageType::InputKeyboard;
                 msg.vkCode = vk;
                 msg.pressed = (event.type == SDL_KEYDOWN) ? 1 : 0;
-                inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                SendInput(msg);
             }
         }
     }
 }
+
 ```
 
 18. *client/src/network/webrtc_client.cpp*
@@ -2003,8 +2018,6 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
 #include "signaling_message.h"
 #include <algorithm>
 #include <iostream>
-
-using json = nlohmann::json;
 
 WebRTCClient::WebRTCClient() {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
@@ -2016,6 +2029,7 @@ WebRTCClient::~WebRTCClient() noexcept {
 
 bool WebRTCClient::Initialize() {
     Shutdown();
+    signalingClosed_ = false;
     sessionExecutor_.Start([this] { CloseSession(); });
     return true;
 }
@@ -2031,14 +2045,17 @@ void WebRTCClient::RecreatePeerConnection() {
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
         std::cout << "[WebRTC Client] Local Description (" << desc.typeString() << ") -> Signaling" << std::endl;
         if (signalingSend_) {
-            json msg = { {"type", desc.typeString()}, {"sdp", std::string(desc)} };
+            auto msg = MakeSessionMessage(desc.typeString(), signalingSessionId_);
+            msg["sdp"] = std::string(desc);
             signalingSend_(msg.dump());
         }
     }));
 
     pc_->onLocalCandidate(sessionExecutor_.Bind(session, [this](rtc::Candidate cand) {
         if (signalingSend_) {
-            json msg = { {"type", "ice_candidate"}, {"candidate", cand.candidate()}, {"sdpMid", cand.mid()} };
+            auto msg = MakeSessionMessage("ice_candidate", signalingSessionId_);
+            msg["candidate"] = cand.candidate();
+            msg["sdpMid"] = cand.mid();
             signalingSend_(msg.dump());
         }
     }));
@@ -2081,13 +2098,14 @@ void WebRTCClient::RecreatePeerConnection() {
 
                 const std::span bytes(reinterpret_cast<const uint8_t*>(bin->data()), bin->size());
                 if (bytes.front() == static_cast<uint8_t>(MessageType::CursorPosition)) {
-                    if (const auto pos = ReadPackedMessage<CursorPositionMessage>(bytes);
+                    if (const auto pos = ReadProtocolMessage<CursorPositionMessage>(bytes);
                         pos && pos->visible <= 1 && cursorPositionCallback_) {
                         cursorPositionCallback_(*pos);
                     }
-                } else if (cursorShapeCallback_ && bytes.size() >= sizeof(CursorShapeMessage)) {
-                    const auto shape = ReadPackedMessage<CursorShapeMessage>(bytes.first(sizeof(CursorShapeMessage)));
-                    const auto pixels = bytes.subspan(sizeof(CursorShapeMessage));
+                } else if (cursorShapeCallback_ && bytes.size() >= PROTOCOL_MESSAGE_SIZE<CursorShapeMessage>) {
+                    constexpr auto HEADER_SIZE = PROTOCOL_MESSAGE_SIZE<CursorShapeMessage>;
+                    const auto shape = ReadProtocolMessage<CursorShapeMessage>(bytes.first(HEADER_SIZE));
+                    const auto pixels = bytes.subspan(HEADER_SIZE);
                     if (shape && IsValidCursorShape(*shape, pixels.size())) {
                         cursorShapeCallback_(*shape, pixels.data());
                     }
@@ -2120,8 +2138,7 @@ void WebRTCClient::RecreatePeerConnection() {
                 restartRequested_ = true;
                 std::cout << "[WebRTC Client] Connection failed -> requesting restart" << std::endl;
                 if (signalingSend_) {
-                    json restartMsg = { {"type", "restart"} };
-                    signalingSend_(restartMsg.dump());
+                    signalingSend_(MakeSessionMessage("restart", signalingSessionId_).dump());
                 }
             }
         }
@@ -2152,11 +2169,8 @@ void WebRTCClient::CheckAndSendFeedback() {
             msg.lostPackets = periodLostPackets_;
             msg.frameJitterMs = 0;
 
-            rtc::binary payload(
-                reinterpret_cast<const std::byte*>(&msg),
-                reinterpret_cast<const std::byte*>(&msg) + sizeof(NetworkFeedbackMessage)
-            );
-            control->send(std::move(payload));
+            const auto bytes = WriteProtocolMessage(msg);
+            control->send(rtc::binary(bytes.begin(), bytes.end()));
         }
 
         periodReceivedPackets_ = 0;
@@ -2433,6 +2447,7 @@ void WebRTCClient::CloseSession() noexcept {
     connected_ = false;
     hasRemoteDescription_ = false;
     restartRequested_ = false;
+    signalingSessionId_.clear();
     pendingCandidates_.clear();
 
     reorderBuffer_.clear();
@@ -2467,22 +2482,52 @@ void WebRTCClient::ProcessSignalingMessage(const std::string& msg) {
     sessionExecutor_.Bind([this](std::string message) { HandleSignalingMessage(message); })(msg);
 }
 
+void WebRTCClient::OnSignalingDisconnected() {
+    sessionExecutor_.Bind([this] {
+        signalingClosed_ = true;
+        CloseSession();
+    })();
+}
+
 void WebRTCClient::HandleSignalingMessage(const std::string& msg) {
+    if (signalingClosed_) return;
     try {
         const auto data = ParseSignalingMessage(msg);
         const auto* type = FindSignalingString(data, "type");
         if (!type) return;
 
-        if (*type == "offer") {
+        if (*type == "protocol_error") {
+            std::cerr << "[WebRTC Client] Signaling rejected the protocol version or stream profile" << std::endl;
+            CloseSession();
+            return;
+        }
+        if (!UsesSupportedProtocol(data)) {
+            if (*type == "start_session" || *type == "offer") {
+                std::cerr << "[WebRTC Client] Unsupported signaling protocol version" << std::endl;
+            }
+            return;
+        }
+        const auto* sessionId = FindSignalingSessionId(data);
+        if (!sessionId) return;
+
+        if (*type == "start_session") {
+            if (!UsesSupportedProfile(data)) {
+                std::cerr << "[WebRTC Client] Unsupported stream profile" << std::endl;
+                return;
+            }
+            if (*sessionId == signalingSessionId_) return;
+            CloseSession();
+            signalingSessionId_ = *sessionId;
+        } else if (*sessionId != signalingSessionId_) {
+            return;
+        } else if (*type == "end_session") {
+            CloseSession();
+        } else if (*type == "offer" && !hasRemoteDescription_) {
             const auto* sdp = FindSignalingString(data, "sdp");
             if (!sdp || sdp->empty()) return;
             rtc::Description offer(*sdp, *type);
             if (!offer.hasAudioOrVideo()) return;
             std::cout << "[WebRTC Client] Received Offer -> Setting Remote Description" << std::endl;
-            if (hasRemoteDescription_) {
-                std::cout << "[WebRTC Client] Recreating PC for new session" << std::endl;
-                CloseSession();
-            }
             try {
                 if (!pc_) {
                     RecreatePeerConnection();
@@ -2532,11 +2577,8 @@ void WebRTCClient::ApplyClientConfig(const ClientConfigMessage& config) {
     hasPendingConfig_ = true;
 
     if (auto control = controlChannel_.load(); control && control->isOpen()) {
-        rtc::binary payload(
-            reinterpret_cast<const std::byte*>(&config),
-            reinterpret_cast<const std::byte*>(&config) + sizeof(ClientConfigMessage)
-        );
-        control->send(std::move(payload));
+        const auto bytes = WriteProtocolMessage(config);
+        control->send(rtc::binary(bytes.begin(), bytes.end()));
         std::cout << "[WebRTC Client] Sent ClientConfig: "
                   << config.width << "x" << config.height
                   << " @" << config.refreshRate << "Hz, Max Bitrate: "
@@ -2551,11 +2593,8 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     msg.type = MessageType::NackRequest;
     msg.firstSeq = firstSeq;
     msg.count = (std::min)(count, ProtocolLimits::NACK_PACKETS);
-    rtc::binary payload(
-        reinterpret_cast<const std::byte*>(&msg),
-        reinterpret_cast<const std::byte*>(&msg) + sizeof(NackMessage)
-    );
-    control->send(std::move(payload));
+    const auto bytes = WriteProtocolMessage(msg);
+    control->send(rtc::binary(bytes.begin(), bytes.end()));
 }
 
 void WebRTCClient::NotifyFrameDropped() {
@@ -2571,11 +2610,8 @@ void WebRTCClient::RequestIDR() {
     if (auto control = controlChannel_.load(); control && control->isOpen()) {
         ControlCommandMessage msg;
         msg.command = ControlCommandType::RequestIDR;
-        rtc::binary payload(
-            reinterpret_cast<const std::byte*>(&msg),
-            reinterpret_cast<const std::byte*>(&msg) + sizeof(ControlCommandMessage)
-        );
-        control->send(std::move(payload));
+        const auto bytes = WriteProtocolMessage(msg);
+        control->send(rtc::binary(bytes.begin(), bytes.end()));
     }
 }
 
@@ -3230,14 +3266,16 @@ private:
 ```
 #pragma once
 
+#include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <type_traits>
-
-#pragma pack(push, 1)
+#include <utility>
 
 enum class MessageType : uint8_t {
     InputMouseRelative = 1,
@@ -3257,30 +3295,40 @@ struct MouseRelativeMessage {
     MessageType type{MessageType::InputMouseRelative};
     int32_t deltaX{0};
     int32_t deltaY{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseRelativeMessage::type, &MouseRelativeMessage::deltaX,
+                                                   &MouseRelativeMessage::deltaY);
 };
 
 struct MouseAbsoluteMessage {
     MessageType type{MessageType::InputMouseAbsolute};
     uint16_t x{0};
     uint16_t y{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseAbsoluteMessage::type, &MouseAbsoluteMessage::x,
+                                                   &MouseAbsoluteMessage::y);
 };
 
 struct MouseButtonMessage {
     MessageType type{MessageType::InputMouseButton};
     uint8_t button{0};
     uint8_t pressed{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseButtonMessage::type, &MouseButtonMessage::button,
+                                                   &MouseButtonMessage::pressed);
 };
 
 struct MouseWheelMessage {
     MessageType type{MessageType::InputMouseWheel};
     int32_t deltaX{0};
     int32_t deltaY{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseWheelMessage::type, &MouseWheelMessage::deltaX,
+                                                   &MouseWheelMessage::deltaY);
 };
 
 struct KeyboardMessage {
     MessageType type{MessageType::InputKeyboard};
     uint16_t vkCode{0};
     uint8_t pressed{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&KeyboardMessage::type, &KeyboardMessage::vkCode,
+                                                   &KeyboardMessage::pressed);
 };
 
 struct CursorPositionMessage {
@@ -3288,6 +3336,8 @@ struct CursorPositionMessage {
     int32_t x{0};
     int32_t y{0};
     uint8_t visible{1};
+    static constexpr auto WIRE_FIELDS = std::tuple(&CursorPositionMessage::type, &CursorPositionMessage::x,
+                                                   &CursorPositionMessage::y, &CursorPositionMessage::visible);
 };
 
 struct CursorShapeMessage {
@@ -3297,6 +3347,9 @@ struct CursorShapeMessage {
     int32_t hotspotX{0};
     int32_t hotspotY{0};
     uint32_t dataSize{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&CursorShapeMessage::type, &CursorShapeMessage::width,
+                                                   &CursorShapeMessage::height, &CursorShapeMessage::hotspotX,
+                                                   &CursorShapeMessage::hotspotY, &CursorShapeMessage::dataSize);
 };
 
 enum class ControlCommandType : uint8_t {
@@ -3307,6 +3360,7 @@ enum class ControlCommandType : uint8_t {
 struct ControlCommandMessage {
     MessageType type{MessageType::ControlCommand};
     ControlCommandType command{ControlCommandType::RequestIDR};
+    static constexpr auto WIRE_FIELDS = std::tuple(&ControlCommandMessage::type, &ControlCommandMessage::command);
 };
 
 struct ClientConfigMessage {
@@ -3315,6 +3369,9 @@ struct ClientConfigMessage {
     uint32_t height{1080};
     uint32_t refreshRate{60};
     uint32_t maxBitrateKbps{35000};
+    static constexpr auto WIRE_FIELDS = std::tuple(&ClientConfigMessage::type, &ClientConfigMessage::width,
+                                                   &ClientConfigMessage::height, &ClientConfigMessage::refreshRate,
+                                                   &ClientConfigMessage::maxBitrateKbps);
 };
 
 struct NetworkFeedbackMessage {
@@ -3322,14 +3379,16 @@ struct NetworkFeedbackMessage {
     uint32_t receivedPackets{0};
     uint32_t lostPackets{0};
     uint32_t frameJitterMs{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&NetworkFeedbackMessage::type, &NetworkFeedbackMessage::receivedPackets,
+                                                   &NetworkFeedbackMessage::lostPackets, &NetworkFeedbackMessage::frameJitterMs);
 };
 
 struct NackMessage {
     MessageType type{MessageType::NackRequest};
     uint16_t firstSeq{0};
     uint16_t count{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&NackMessage::type, &NackMessage::firstSeq, &NackMessage::count);
 };
-#pragma pack(pop)
 
 namespace ProtocolLimits {
 
@@ -3347,14 +3406,62 @@ inline constexpr uint32_t MAX_BITRATE_KBPS = (std::numeric_limits<uint32_t>::max
 
 }
 
+namespace ProtocolDetail {
+
+template <typename Field>
+constexpr void WriteField(std::byte*& output, Field value) noexcept {
+    if constexpr (std::is_enum_v<Field>) {
+        WriteField(output, static_cast<std::underlying_type_t<Field>>(value));
+    } else {
+        const uint64_t bits = std::bit_cast<std::make_unsigned_t<Field>>(value);
+        for (std::size_t offset = 0; offset < sizeof(Field); ++offset) {
+            *output++ = static_cast<std::byte>((bits >> (offset * 8)) & 0xFF);
+        }
+    }
+}
+
+template <typename Field>
+constexpr void ReadField(const uint8_t*& input, Field& value) noexcept {
+    if constexpr (std::is_enum_v<Field>) {
+        std::underlying_type_t<Field> underlying{};
+        ReadField(input, underlying);
+        value = static_cast<Field>(underlying);
+    } else {
+        uint64_t bits = 0;
+        for (std::size_t offset = 0; offset < sizeof(Field); ++offset) {
+            bits |= static_cast<uint64_t>(*input++) << (offset * 8);
+        }
+        value = std::bit_cast<Field>(static_cast<std::make_unsigned_t<Field>>(bits));
+    }
+}
+
+}
+
 template <typename Message>
-std::optional<Message> ReadPackedMessage(std::span<const uint8_t> bytes) noexcept {
-    static_assert(std::is_trivially_copyable_v<Message>);
+inline constexpr std::size_t PROTOCOL_MESSAGE_SIZE = std::apply([](auto... field) {
+    return (sizeof(std::declval<Message>().*field) + ...);
+}, Message::WIRE_FIELDS);
+
+template <typename Message>
+constexpr auto WriteProtocolMessage(const Message& message) noexcept {
+    std::array<std::byte, PROTOCOL_MESSAGE_SIZE<Message>> bytes{};
+    auto* output = bytes.data();
+    std::apply([&](auto... field) {
+        (ProtocolDetail::WriteField(output, message.*field), ...);
+    }, Message::WIRE_FIELDS);
+    return bytes;
+}
+
+template <typename Message>
+constexpr std::optional<Message> ReadProtocolMessage(std::span<const uint8_t> bytes) noexcept {
     Message message{};
-    if (bytes.size() != sizeof(Message) || bytes.front() != static_cast<uint8_t>(message.type)) {
+    if (bytes.size() != PROTOCOL_MESSAGE_SIZE<Message> || bytes.front() != static_cast<uint8_t>(message.type)) {
         return std::nullopt;
     }
-    std::memcpy(&message, bytes.data(), sizeof(Message));
+    const auto* input = bytes.data();
+    std::apply([&](auto... field) {
+        (ProtocolDetail::ReadField(input, message.*field), ...);
+    }, Message::WIRE_FIELDS);
     return message;
 }
 
@@ -3362,7 +3469,7 @@ inline bool IsValidCursorShape(const CursorShapeMessage& shape, std::size_t payl
     return shape.width > 0 && shape.width <= ProtocolLimits::CURSOR_SIDE &&
            shape.height > 0 && shape.height <= ProtocolLimits::CURSOR_SIDE &&
            payloadSize == shape.dataSize && payloadSize == shape.width * shape.height * 4 &&
-           payloadSize <= ProtocolLimits::CURSOR_MESSAGE_BYTES - sizeof(CursorShapeMessage);
+           payloadSize <= ProtocolLimits::CURSOR_MESSAGE_BYTES - PROTOCOL_MESSAGE_SIZE<CursorShapeMessage>;
 }
 
 ```
@@ -3560,11 +3667,24 @@ void CloseSessionTransport(std::shared_ptr<Transport> transport) noexcept {
 
 #include <nlohmann/json.hpp>
 #include <rtc/rtc.hpp>
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+inline constexpr int SIGNALING_PROTOCOL_VERSION = 1;
+inline constexpr std::string_view STREAM_PROFILE = "hevc-opus-input-v1";
+
+inline nlohmann::json MakeSignalingRegistration(std::string_view role) {
+    return {{"type", "register"}, {"role", role}, {"version", SIGNALING_PROTOCOL_VERSION}, {"profile", STREAM_PROFILE}};
+}
+
+inline nlohmann::json MakeSessionMessage(std::string_view type, const std::string& sessionId) {
+    return {{"type", type}, {"version", SIGNALING_PROTOCOL_VERSION}, {"sessionId", sessionId}};
+}
 
 inline nlohmann::json ParseSignalingMessage(const std::string& message) {
     using ParseEvent = nlohmann::json::parse_event_t;
@@ -3586,6 +3706,26 @@ inline const std::string* FindSignalingString(const nlohmann::json& message, con
         return nullptr;
     }
     return value->get_ptr<const std::string*>();
+}
+
+inline bool UsesSupportedProtocol(const nlohmann::json& message) {
+    const auto version = message.find("version");
+    return version != message.end() && version->is_number_integer() && *version == SIGNALING_PROTOCOL_VERSION;
+}
+
+inline bool UsesSupportedProfile(const nlohmann::json& message) {
+    const auto* profile = FindSignalingString(message, "profile");
+    return profile && *profile == STREAM_PROFILE;
+}
+
+inline const std::string* FindSignalingSessionId(const nlohmann::json& message) {
+    const auto* id = FindSignalingString(message, "sessionId");
+    if (!id || id->size() != 32 || !std::all_of(id->begin(), id->end(), [](char value) {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+    })) {
+        return nullptr;
+    }
+    return id;
 }
 
 inline void ApplyPendingIceCandidates(rtc::PeerConnection& connection, std::vector<rtc::Candidate>& pending) {
@@ -3696,7 +3836,57 @@ private:
 #endif
 ```
 
-26. *host/CMakeLists.txt*
+26. *common/tests/protocol_format.cpp*
+```
+#include "protocol.h"
+
+template <typename Message, std::size_t Size>
+constexpr bool MatchesFormat(const Message& message, const std::array<uint8_t, Size>& expected) {
+    const auto encoded = WriteProtocolMessage(message);
+    if (encoded.size() != expected.size()) {
+        return false;
+    }
+
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        if (std::to_integer<uint8_t>(encoded[index]) != expected[index]) {
+            return false;
+        }
+    }
+
+    const auto decoded = ReadProtocolMessage<Message>(expected);
+    auto incorrectType = expected;
+    incorrectType.front() = 0;
+    return decoded && WriteProtocolMessage(*decoded) == encoded &&
+           !ReadProtocolMessage<Message>(std::span(expected).first(Size - 1)) &&
+           !ReadProtocolMessage<Message>(incorrectType);
+}
+
+static_assert(MatchesFormat(MouseRelativeMessage{MessageType::InputMouseRelative, -2, 0x12345678},
+                            std::array<uint8_t, 9>{1, 0xFE, 0xFF, 0xFF, 0xFF, 0x78, 0x56, 0x34, 0x12}));
+static_assert(MatchesFormat(MouseButtonMessage{MessageType::InputMouseButton, 5, 1},
+                            std::array<uint8_t, 3>{2, 5, 1}));
+static_assert(MatchesFormat(MouseWheelMessage{MessageType::InputMouseWheel, -1, 2},
+                            std::array<uint8_t, 9>{3, 0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0}));
+static_assert(MatchesFormat(KeyboardMessage{MessageType::InputKeyboard, 0x1234, 1},
+                            std::array<uint8_t, 4>{4, 0x34, 0x12, 1}));
+static_assert(MatchesFormat(CursorPositionMessage{MessageType::CursorPosition, 1, -2, 0},
+                            std::array<uint8_t, 10>{5, 1, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0}));
+static_assert(MatchesFormat(CursorShapeMessage{MessageType::CursorShape, 2, 3, 1, 0, 24},
+                            std::array<uint8_t, 21>{6, 2, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0}));
+static_assert(MatchesFormat(ControlCommandMessage{MessageType::ControlCommand, ControlCommandType::RequestIDR},
+                            std::array<uint8_t, 2>{7, 1}));
+static_assert(MatchesFormat(MouseAbsoluteMessage{MessageType::InputMouseAbsolute, 0x1234, 0xFFFF},
+                            std::array<uint8_t, 5>{8, 0x34, 0x12, 0xFF, 0xFF}));
+static_assert(MatchesFormat(ClientConfigMessage{MessageType::ClientConfig, 1920, 1080, 60, 35000},
+                            std::array<uint8_t, 17>{9, 0x80, 7, 0, 0, 0x38, 4, 0, 0, 60, 0, 0, 0, 0xB8, 0x88, 0, 0}));
+static_assert(MatchesFormat(NetworkFeedbackMessage{MessageType::NetworkFeedback, 0xFFFFFFFF, 1, 2},
+                            std::array<uint8_t, 13>{10, 0xFF, 0xFF, 0xFF, 0xFF, 1, 0, 0, 0, 2, 0, 0, 0}));
+static_assert(MatchesFormat(NackMessage{MessageType::NackRequest, 0xFFFF, 64},
+                            std::array<uint8_t, 5>{11, 0xFF, 0xFF, 64, 0}));
+
+```
+
+27. *host/CMakeLists.txt*
 ```
 find_package(LibDataChannel CONFIG REQUIRED)
 find_package(Opus CONFIG REQUIRED)
@@ -3737,7 +3927,7 @@ target_link_libraries(eidolon_host PRIVATE
 )
 ```
 
-27. *host/include/audio/audio_capturer.h*
+28. *host/include/audio/audio_capturer.h*
 ```
 #pragma once
 
@@ -3758,7 +3948,7 @@ public:
 };
 ```
 
-28. *host/include/audio/wasapi_opus_capturer.h*
+29. *host/include/audio/wasapi_opus_capturer.h*
 ```
 #pragma once
 
@@ -3827,7 +4017,7 @@ private:
 };
 ```
 
-29. *host/include/capture/dxgi_capturer.h*
+30. *host/include/capture/dxgi_capturer.h*
 ```
 #pragma once
 
@@ -3899,7 +4089,7 @@ private:
 };
 ```
 
-30. *host/include/capture/frame_capturer.h*
+31. *host/include/capture/frame_capturer.h*
 ```
 #pragma once
 
@@ -3935,7 +4125,7 @@ public:
 };
 ```
 
-31. *host/include/color_converter/color_converter.h*
+32. *host/include/color_converter/color_converter.h*
 ```
 #pragma once
 
@@ -3957,7 +4147,7 @@ public:
 };
 ```
 
-32. *host/include/color_converter/d3d11_video_processor.h*
+33. *host/include/color_converter/d3d11_video_processor.h*
 ```
 #pragma once
 
@@ -4003,7 +4193,7 @@ private:
 };
 ```
 
-33. *host/include/encoder/nvenc_encoder.h*
+34. *host/include/encoder/nvenc_encoder.h*
 ```
 #pragma once
 
@@ -4083,7 +4273,7 @@ private:
 
 ```
 
-34. *host/include/encoder/video_encoder.h*
+35. *host/include/encoder/video_encoder.h*
 ```
 #pragma once
 
@@ -4125,7 +4315,7 @@ public:
 };
 ```
 
-35. *host/include/input/input_injector.h*
+36. *host/include/input/input_injector.h*
 ```
 #pragma once
 
@@ -4144,7 +4334,7 @@ public:
 };
 ```
 
-36. *host/include/input/windows_input_injector.h*
+37. *host/include/input/windows_input_injector.h*
 ```
 #pragma once
 
@@ -4171,18 +4361,15 @@ private:
 };
 ```
 
-37. *host/include/network/signaling_client.h*
+38. *host/include/network/signaling_client.h*
 ```
 #pragma once
 
 #include "session_execution.h"
 #include <rtc/rtc.hpp>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <memory>
 #include <functional>
-
-using json = nlohmann::json;
 
 class SignalingClient {
 public:
@@ -4211,7 +4398,7 @@ private:
 
 ```
 
-38. *host/include/network/webrtc_streamer.h*
+39. *host/include/network/webrtc_streamer.h*
 ```
 #pragma once
 
@@ -4237,6 +4424,7 @@ public:
     void Shutdown() noexcept;
 
     void ProcessSignalingMessage(const std::string& msg);
+    void OnSignalingDisconnected();
     
     bool SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs = 0);
     void SendAudioFrame(const uint8_t* data, size_t size);
@@ -4265,7 +4453,7 @@ public:
     bool IsPeerConnected() const { return peerConnected_; }
 
 private:
-    void CreatePeerConnection();
+    void CreatePeerConnection(const std::string& sessionId);
     void CloseSession() noexcept;
     void SetPeerConnected(bool connected);
     void HandleSignalingMessage(const std::string& msg);
@@ -4297,6 +4485,8 @@ private:
     std::atomic<bool> peerConnected_{false};
     std::mutex inputMutex_;
     bool hasRemoteDescription_{false};
+    bool signalingClosed_{false};
+    std::string signalingSessionId_;
     std::vector<rtc::Candidate> pendingCandidates_;
 
     uint16_t rtpSequenceNumber_{0};
@@ -4317,7 +4507,7 @@ private:
 
 ```
 
-39. *host/src/main.cpp*
+40. *host/src/main.cpp*
 ```
 #include "protocol.h"
 #include "mmcss.h"
@@ -4466,6 +4656,11 @@ int main() {
         signaling.SetOnMessageCallback([&](const std::string& msg) {
             streamer.ProcessSignalingMessage(msg);
         });
+        signaling.SetOnStateChangeCallback([&](bool connected) {
+            if (!connected) {
+                streamer.OnSignalingDisconnected();
+            }
+        });
 
         streamer.SetSignalingSender([&](const std::string& msg) {
             signaling.SendText(msg);
@@ -4509,28 +4704,28 @@ int main() {
             const std::span bytes(data, size);
             switch (static_cast<MessageType>(bytes.front())) {
             case MessageType::InputMouseAbsolute:
-                if (const auto msg = ReadPackedMessage<MouseAbsoluteMessage>(bytes)) {
+                if (const auto msg = ReadProtocolMessage<MouseAbsoluteMessage>(bytes)) {
                     inputInjector.InjectMouseAbsolute(msg->x, msg->y);
                 }
                 break;
             case MessageType::InputMouseRelative:
-                if (const auto msg = ReadPackedMessage<MouseRelativeMessage>(bytes)) {
+                if (const auto msg = ReadProtocolMessage<MouseRelativeMessage>(bytes)) {
                     inputInjector.InjectMouseRelative(msg->deltaX, msg->deltaY);
                 }
                 break;
             case MessageType::InputMouseButton:
-                if (const auto msg = ReadPackedMessage<MouseButtonMessage>(bytes);
+                if (const auto msg = ReadProtocolMessage<MouseButtonMessage>(bytes);
                     msg && msg->button >= 1 && msg->button <= 5 && msg->pressed <= 1) {
                     inputInjector.InjectMouseButton(msg->button, msg->pressed != 0);
                 }
                 break;
             case MessageType::InputMouseWheel:
-                if (const auto msg = ReadPackedMessage<MouseWheelMessage>(bytes)) {
+                if (const auto msg = ReadProtocolMessage<MouseWheelMessage>(bytes)) {
                     inputInjector.InjectMouseWheel(msg->deltaX, msg->deltaY);
                 }
                 break;
             case MessageType::InputKeyboard:
-                if (const auto msg = ReadPackedMessage<KeyboardMessage>(bytes);
+                if (const auto msg = ReadProtocolMessage<KeyboardMessage>(bytes);
                     msg && msg->vkCode >= 1 && msg->vkCode <= 254 && msg->pressed <= 1) {
                     inputInjector.InjectKeyboard(msg->vkCode, msg->pressed != 0);
                 }
@@ -4737,7 +4932,7 @@ int main() {
 
 ```
 
-40. *host/src/audio/wasapi_opus_capturer.cpp*
+41. *host/src/audio/wasapi_opus_capturer.cpp*
 ```
 #include "audio/wasapi_opus_capturer.h"
 #include "protocol.h"
@@ -5163,7 +5358,7 @@ void WasapiOpusCapturer::Stop() noexcept {
 
 ```
 
-41. *host/src/capture/dxgi_capturer.cpp*
+42. *host/src/capture/dxgi_capturer.cpp*
 ```
 #include "capture/dxgi_capturer.h"
 #include <iostream>
@@ -5446,7 +5641,7 @@ void DXGICapturer::ProcessCursor(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
 }
 ```
 
-42. *host/src/color_converter/d3d11_video_processor.cpp*
+43. *host/src/color_converter/d3d11_video_processor.cpp*
 ```
 #include "color_converter/d3d11_video_processor.h"
 
@@ -5740,7 +5935,7 @@ bool D3D11VideoProcessorConverter::ConvertTo(ID3D11Texture2D* pInputTexture, ID3
 }
 ```
 
-43. *host/src/encoder/nvenc_encoder.cpp*
+44. *host/src/encoder/nvenc_encoder.cpp*
 ```
 #include "encoder/nvenc_encoder.h"
 #include <iostream>
@@ -6137,7 +6332,7 @@ bool NVENCEncoder::EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) {
 
 ```
 
-44. *host/src/input/windows_input_injector.cpp*
+45. *host/src/input/windows_input_injector.cpp*
 ```
 #include "input/windows_input_injector.h"
 #include <limits>
@@ -6287,9 +6482,10 @@ void WindowsInputInjector::ReleaseAll() noexcept {
 
 ```
 
-45. *host/src/network/signaling_client.cpp*
+46. *host/src/network/signaling_client.cpp*
 ```
 #include "network/signaling_client.h"
+#include "signaling_message.h"
 
 SignalingClient::SignalingClient(std::string url) : serverUrl_(std::move(url)) {
     ws_ = std::make_shared<rtc::WebSocket>();
@@ -6305,8 +6501,7 @@ void SignalingClient::Connect() {
     auto callbacks = std::make_shared<SessionGate>();
     callbacks_.store(callbacks);
     ws_->onOpen(SessionGate::Guard(callbacks, [this]() {
-        json regMsg = {{"type", "register"}, {"role", "host"}};
-        ws_->send(regMsg.dump());
+        ws_->send(MakeSignalingRegistration("host").dump());
         if (onStateChange_) {
             onStateChange_(true);
         }
@@ -6351,7 +6546,7 @@ void SignalingClient::SendText(const std::string& message) {
 
 ```
 
-46. *host/src/network/webrtc_streamer.cpp*
+47. *host/src/network/webrtc_streamer.cpp*
 ```
 #include "network/webrtc_streamer.h"
 #include "signaling_message.h"
@@ -6359,8 +6554,6 @@ void SignalingClient::SendText(const std::string& message) {
 #include <cstring>
 #include <iostream>
 #include <windows.h>
-
-using json = nlohmann::json;
 
 WebRTCStreamer::WebRTCStreamer() {
     rtpPacketBuffer_.resize(ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES);
@@ -6372,12 +6565,14 @@ WebRTCStreamer::~WebRTCStreamer() noexcept {
 }
 
 bool WebRTCStreamer::Initialize() {
+    signalingClosed_ = false;
     sessionExecutor_.Start([this] { CloseSession(); });
     return true;
 }
 
-void WebRTCStreamer::CreatePeerConnection() {
+void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
     CloseSession();
+    signalingSessionId_ = sessionId;
     auto session = std::make_shared<SessionGate>();
 
     rtc::Configuration config;
@@ -6389,14 +6584,17 @@ void WebRTCStreamer::CreatePeerConnection() {
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
         std::cout << "[WebRTC Host] Local Description (" << desc.typeString() << ") -> Signaling" << std::endl;
         if (signalingSend_) {
-            json msg = { {"type", desc.typeString()}, {"sdp", std::string(desc)} };
+            auto msg = MakeSessionMessage(desc.typeString(), signalingSessionId_);
+            msg["sdp"] = std::string(desc);
             signalingSend_(msg.dump());
         }
     }));
 
     pc_->onLocalCandidate(sessionExecutor_.Bind(session, [this](rtc::Candidate cand) {
         if (signalingSend_) {
-            json msg = { {"type", "ice_candidate"}, {"candidate", cand.candidate()}, {"sdpMid", cand.mid()} };
+            auto msg = MakeSessionMessage("ice_candidate", signalingSessionId_);
+            msg["candidate"] = cand.candidate();
+            msg["sdpMid"] = cand.mid();
             signalingSend_(msg.dump());
         }
     }));
@@ -6493,7 +6691,7 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
     });
     controlChannel_->onMessage([dispatchControl = std::move(dispatchControl)](std::variant<rtc::binary, std::string> data) {
         if (auto* bin = std::get_if<rtc::binary>(&data); bin && !bin->empty() &&
-            bin->size() <= sizeof(ClientConfigMessage)) {
+            bin->size() <= PROTOCOL_MESSAGE_SIZE<ClientConfigMessage>) {
             dispatchControl(std::move(*bin));
         }
     });
@@ -6502,14 +6700,14 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
 void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
     switch (static_cast<MessageType>(bytes.front())) {
     case MessageType::ControlCommand:
-        if (const auto command = ReadPackedMessage<ControlCommandMessage>(bytes);
+        if (const auto command = ReadProtocolMessage<ControlCommandMessage>(bytes);
             command && controlCallback_ &&
             (command->command == ControlCommandType::RequestIDR || command->command == ControlCommandType::KeepAlive)) {
             controlCallback_(command->command);
         }
         break;
     case MessageType::ClientConfig:
-        if (const auto config = ReadPackedMessage<ClientConfigMessage>(bytes);
+        if (const auto config = ReadProtocolMessage<ClientConfigMessage>(bytes);
             config && config->width > 0 && config->height > 0 && config->maxBitrateKbps <= ProtocolLimits::MAX_BITRATE_KBPS) {
             if (config->maxBitrateKbps > 0) {
                 maxBitrateBps_ = config->maxBitrateKbps * 1000;
@@ -6521,12 +6719,12 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
         }
         break;
     case MessageType::NetworkFeedback:
-        if (const auto feedback = ReadPackedMessage<NetworkFeedbackMessage>(bytes)) {
+        if (const auto feedback = ReadProtocolMessage<NetworkFeedbackMessage>(bytes)) {
             OnNetworkFeedback(*feedback);
         }
         break;
     case MessageType::NackRequest:
-        if (const auto nack = ReadPackedMessage<NackMessage>(bytes);
+        if (const auto nack = ReadProtocolMessage<NackMessage>(bytes);
             nack && nack->count > 0 && nack->count <= ProtocolLimits::NACK_PACKETS) {
             RetransmitPackets(*nack);
         }
@@ -6546,6 +6744,7 @@ void WebRTCStreamer::CloseSession() noexcept {
         session->Retire();
     }
     hasRemoteDescription_ = false;
+    signalingSessionId_.clear();
     pendingCandidates_.clear();
     retransmitBuffer_.clear();
 
@@ -6561,21 +6760,52 @@ void WebRTCStreamer::ProcessSignalingMessage(const std::string& msg) {
     sessionExecutor_.Bind([this](std::string message) { HandleSignalingMessage(message); })(msg);
 }
 
+void WebRTCStreamer::OnSignalingDisconnected() {
+    sessionExecutor_.Bind([this] {
+        signalingClosed_ = true;
+        CloseSession();
+    })();
+}
+
 void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
+    if (signalingClosed_) return;
     try {
         const auto data = ParseSignalingMessage(msg);
         const auto* type = FindSignalingString(data, "type");
         if (!type) return;
 
-        if (*type == "start_session" || *type == "restart") {
-            std::cout << "[WebRTC Host] " << *type << " -> Starting session" << std::endl;
+        if (*type == "protocol_error") {
+            std::cerr << "[WebRTC Host] Signaling rejected the protocol version or stream profile" << std::endl;
+            CloseSession();
+            return;
+        }
+        if (!UsesSupportedProtocol(data)) {
+            if (*type == "start_session") {
+                std::cerr << "[WebRTC Host] Unsupported signaling protocol version" << std::endl;
+            }
+            return;
+        }
+        const auto* sessionId = FindSignalingSessionId(data);
+        if (!sessionId) return;
+
+        if (*type == "start_session") {
+            if (!UsesSupportedProfile(data)) {
+                std::cerr << "[WebRTC Host] Unsupported stream profile" << std::endl;
+                return;
+            }
+            if (*sessionId == signalingSessionId_) return;
+            std::cout << "[WebRTC Host] Starting negotiated session" << std::endl;
             try {
-                CreatePeerConnection();
+                CreatePeerConnection(*sessionId);
             } catch (...) {
                 CloseSession();
                 throw;
             }
-        } else if (*type == "answer" && pc_) {
+        } else if (*sessionId != signalingSessionId_) {
+            return;
+        } else if (*type == "end_session") {
+            CloseSession();
+        } else if (*type == "answer" && pc_ && !hasRemoteDescription_) {
             const auto* sdp = FindSignalingString(data, "sdp");
             if (!sdp || sdp->empty()) return;
             rtc::Description answer(*sdp, *type);
@@ -6782,14 +7012,11 @@ void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint
     if (!operation || !peerConnected_ || !cursorChannel_ || !cursorChannel_->isOpen()) return;
 
     try {
-        size_t totalSize = sizeof(CursorShapeMessage) + shape.dataSize;
-        if (totalSize > ProtocolLimits::CURSOR_MESSAGE_BYTES) return;
-
-        rtc::binary payload(totalSize);
-        std::memcpy(payload.data(), &shape, sizeof(CursorShapeMessage));
-        if (data && shape.dataSize > 0) {
-            std::memcpy(payload.data() + sizeof(CursorShapeMessage), data, shape.dataSize);
-        }
+        if (!data || !IsValidCursorShape(shape, shape.dataSize)) return;
+        const auto header = WriteProtocolMessage(shape);
+        rtc::binary payload(header.size() + shape.dataSize);
+        std::memcpy(payload.data(), header.data(), header.size());
+        std::memcpy(payload.data() + header.size(), data, shape.dataSize);
         cursorChannel_->send(std::move(payload));
     } catch (...) {}
 }
@@ -6799,71 +7026,153 @@ void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
     if (!operation || !peerConnected_ || !cursorChannel_ || !cursorChannel_->isOpen()) return;
 
     try {
-        rtc::binary payload(
-            reinterpret_cast<const std::byte*>(&pos),
-            reinterpret_cast<const std::byte*>(&pos) + sizeof(CursorPositionMessage)
-        );
-        cursorChannel_->send(std::move(payload));
+        const auto bytes = WriteProtocolMessage(pos);
+        cursorChannel_->send(rtc::binary(bytes.begin(), bytes.end()));
     } catch (...) {}
 }
 
 ```
 
-47. *signaling/main.py*
+48. *signaling/main.py*
 ```
 import asyncio
 import json
 import logging
+import secrets
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-clients = {}
+PROTOCOL_VERSION = 1
+STREAM_PROFILE = "hevc-opus-input-v1"
 
-async def handler(websocket):
-    role = None
-    try:
-        async for message in websocket:
-            data = json.loads(message)
-            msg_type = data.get("type")
 
-            if msg_type == "register":
-                role = data.get("role")
-                clients[role] = websocket
-                logging.info(f"Зарегистрирован: {role}")
-                
-                # Оповещаем хост только если подключился клиент
-                if role == "client" and "host" in clients:
-                    await clients["host"].send(json.dumps({"type": "start_session"}))
-                continue
+def uses_supported_version(message):
+    version = message.get("version")
+    return type(version) is int and version == PROTOCOL_VERSION
 
-            target = "client" if role == "host" else "host"
-            if target in clients:
-                await clients[target].send(message)
-                logging.info(f"Пересылка {msg_type}: {role} -> {target}")
 
-    except websockets.exceptions.ConnectionClosed:
-        pass
-    finally:
-        if role and role in clients:
-            del clients[role]
-            logging.info(f"Отключен: {role}")
+class Signaling:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.clients = {}
+        self.session_id = None
+
+    @staticmethod
+    async def send(websocket, message):
+        try:
+            await asyncio.wait_for(websocket.send(json.dumps(message)), websocket.ping_timeout)
+            return True
+        except ConnectionClosed:
+            return False
+        except TimeoutError:
+            await websocket.close(code=1011, reason="Signaling send timed out")
+            return False
+
+    def session_message(self, message_type):
+        return {"type": message_type, "version": PROTOCOL_VERSION, "sessionId": self.session_id}
+
+    async def end_session(self):
+        if self.session_id is None:
+            return
+
+        message = self.session_message("end_session")
+        self.session_id = None
+        for websocket in self.clients.values():
+            await self.send(websocket, message)
+
+    async def start_session(self):
+        if "host" not in self.clients or "client" not in self.clients:
+            return
+
+        self.session_id = secrets.token_hex(16)
+        message = self.session_message("start_session")
+        message["profile"] = STREAM_PROFILE
+        if not await self.send(self.clients["client"], message) or not await self.send(self.clients["host"], message):
+            await self.end_session()
+
+    async def route(self, role, data):
+        if self.session_id is None or not uses_supported_version(data) or data.get("sessionId") != self.session_id:
+            return
+
+        message_type = data.get("type")
+        if message_type == "restart" and role == "client":
+            await self.end_session()
+            await self.start_session()
+            return
+
+        if message_type == "ice_candidate":
+            fields = ("candidate", "sdpMid")
+        elif (message_type == "offer" and role == "host") or (message_type == "answer" and role == "client"):
+            fields = ("sdp",)
+        else:
+            return
+
+        if any(not isinstance(data.get(field), str) for field in fields) or not data[fields[0]]:
+            return
+
+        message = self.session_message(message_type)
+        message.update((field, data[field]) for field in fields)
+        target = self.clients["client" if role == "host" else "host"]
+        if not await self.send(target, message):
+            await self.end_session()
+
+    async def handle(self, websocket):
+        role = None
+        try:
+            async for message in websocket:
+                try:
+                    data = json.loads(message)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+
+                async with self.lock:
+                    if role is None:
+                        if data.get("type") != "register":
+                            continue
+                        requested_role = data.get("role")
+                        if (requested_role not in ("host", "client") or not uses_supported_version(data) or
+                                data.get("profile") != STREAM_PROFILE):
+                            await self.send(websocket, {"type": "protocol_error", "version": PROTOCOL_VERSION,
+                                                        "profile": STREAM_PROFILE})
+                            return
+
+                        role = requested_role
+                        await self.end_session()
+                        self.clients[role] = websocket
+                        logging.info("Registered: %s", role)
+                        await self.start_session()
+                    elif self.clients.get(role) is websocket:
+                        await self.route(role, data)
+        except ConnectionClosed:
+            pass
+        finally:
+            async with self.lock:
+                if role is not None and self.clients.get(role) is websocket:
+                    del self.clients[role]
+                    await self.end_session()
+                    logging.info("Disconnected: %s", role)
 
 async def main():
-    async with websockets.serve(handler, "0.0.0.0", 8080):
+    signaling = Signaling()
+    async with websockets.serve(signaling.handle, "0.0.0.0", 8080):
         logging.info("Сигнальный сервер запущен на ws://0.0.0.0:8080")
         await asyncio.Future()
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 ```
 
-48. *signaling/requirements.txt*
+49. *signaling/requirements.txt*
 ```
 websockets>=12.0
 ```
 
-49. *signaling/config/server.json*
+50. *signaling/config/server.json*
 ```
 {
     "host": "0.0.0.0",
@@ -6873,7 +7182,7 @@ websockets>=12.0
 
 ```
 
-50. *third_party/nvenc/include/nvEncodeAPI.h*
+51. *third_party/nvenc/include/nvEncodeAPI.h*
 ```
 [Содержимое файла пропущено по условию]
 ```

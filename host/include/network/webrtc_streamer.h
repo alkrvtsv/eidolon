@@ -22,6 +22,7 @@ public:
     void Shutdown() noexcept;
 
     void ProcessSignalingMessage(const std::string& msg);
+    void OnSignalingDisconnected();
     
     bool SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs = 0);
     void SendAudioFrame(const uint8_t* data, size_t size);
@@ -50,7 +51,7 @@ public:
     bool IsPeerConnected() const { return peerConnected_; }
 
 private:
-    void CreatePeerConnection();
+    void CreatePeerConnection(const std::string& sessionId);
     void CloseSession() noexcept;
     void SetPeerConnected(bool connected);
     void HandleSignalingMessage(const std::string& msg);
@@ -82,6 +83,8 @@ private:
     std::atomic<bool> peerConnected_{false};
     std::mutex inputMutex_;
     bool hasRemoteDescription_{false};
+    bool signalingClosed_{false};
+    std::string signalingSessionId_;
     std::vector<rtc::Candidate> pendingCandidates_;
 
     uint16_t rtpSequenceNumber_{0};

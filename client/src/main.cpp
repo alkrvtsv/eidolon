@@ -1,6 +1,7 @@
 #include "protocol.h"
 #include "mmcss.h"
 #include "spsc_queue.h"
+#include "signaling_message.h"
 #include "decoder/ffmpeg_d3d11va_decoder.h"
 #include "renderer/d3d11_renderer.h"
 #include "audio/sdl_opus_player.h"
@@ -8,7 +9,6 @@
 #include "network/webrtc_client.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
-#include <nlohmann/json.hpp>
 #include <rtc/rtc.hpp>
 #include <iostream>
 #include <fstream>
@@ -21,8 +21,6 @@
 #include <chrono>
 #include <cmath>
 #include <windows.h>
-
-using json = nlohmann::json;
 
 struct EncodedVideoPacket {
     std::vector<uint8_t> data;
@@ -457,8 +455,7 @@ int main(int argc, char* argv[]) try {
 
     ws.onOpen(SessionGate::Guard(signalingCallbacks, [&]() {
         std::cout << "[Client WS] Connected, registering as client..." << std::endl;
-        json reg = { {"type", "register"}, {"role", "client"} };
-        ws.send(reg.dump());
+        ws.send(MakeSignalingRegistration("client").dump());
     }));
 
     ws.onMessage(SessionGate::Guard(signalingCallbacks, [&](std::variant<rtc::binary, std::string> data) {
@@ -470,6 +467,12 @@ int main(int argc, char* argv[]) try {
                    bin && !bin->empty() && bin->size() <= limit) {
             client.ProcessSignalingMessage(std::string(reinterpret_cast<const char*>(bin->data()), bin->size()));
         }
+    }));
+    ws.onClosed(SessionGate::Guard(signalingCallbacks, [&]() {
+        client.OnSignalingDisconnected();
+    }));
+    ws.onError(SessionGate::Guard(signalingCallbacks, [&](const std::string&) {
+        client.OnSignalingDisconnected();
     }));
 
     client.SetSignalingSender([&](const std::string& msg) {

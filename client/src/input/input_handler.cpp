@@ -34,7 +34,7 @@ void InputHandler::ReleaseAllKeys() {
         msg.type = MessageType::InputKeyboard;
         msg.vkCode = vk;
         msg.pressed = 0;
-        inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+        SendInput(msg);
     }
     pressedKeys_.clear();
 
@@ -43,7 +43,7 @@ void InputHandler::ReleaseAllKeys() {
         msg.type = MessageType::InputMouseButton;
         msg.button = btn;
         msg.pressed = 0;
-        inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+        SendInput(msg);
     }
     pressedMouseButtons_.clear();
 }
@@ -149,7 +149,7 @@ LRESULT CALLBACK InputHandler::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
                 msg.type = MessageType::InputKeyboard;
                 msg.vkCode = vk;
                 msg.pressed = isDown ? 1 : 0;
-                instance_->inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                instance_->SendInput(msg);
             }
             return 1;
         }
@@ -294,7 +294,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             msg.type = MessageType::InputMouseButton;
             msg.button = event.button.button;
             msg.pressed = 1;
-            inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+            SendInput(msg);
         }
     } else if (event.type == SDL_MOUSEBUTTONUP) {
         pressedMouseButtons_.erase(event.button.button);
@@ -304,7 +304,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             msg.type = MessageType::InputMouseButton;
             msg.button = event.button.button;
             msg.pressed = 0;
-            inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+            SendInput(msg);
         }
     } else if (event.type == SDL_MOUSEMOTION) {
         if (mouseCaptured_ && inputCallback_) {
@@ -316,14 +316,14 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
                 msg.type = MessageType::InputMouseAbsolute;
                 msg.x = static_cast<uint16_t>((static_cast<uint64_t>(clampedX) * 65535) / windowWidth_);
                 msg.y = static_cast<uint16_t>((static_cast<uint64_t>(clampedY) * 65535) / windowHeight_);
-                inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                SendInput(msg);
             } else {
                 if (event.motion.xrel != 0 || event.motion.yrel != 0) {
                     MouseRelativeMessage msg;
                     msg.type = MessageType::InputMouseRelative;
                     msg.deltaX = event.motion.xrel;
                     msg.deltaY = event.motion.yrel;
-                    inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                    SendInput(msg);
                 }
             }
         }
@@ -333,7 +333,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             msg.type = MessageType::InputMouseWheel;
             msg.deltaX = event.wheel.x;
             msg.deltaY = event.wheel.y;
-            inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+            SendInput(msg);
         }
     } else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) {
         if (event.type == SDL_KEYDOWN) {
@@ -360,7 +360,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
                 msg.type = MessageType::InputKeyboard;
                 msg.vkCode = vk;
                 msg.pressed = (event.type == SDL_KEYDOWN) ? 1 : 0;
-                inputCallback_(reinterpret_cast<const uint8_t*>(&msg), sizeof(msg));
+                SendInput(msg);
             }
         }
     }

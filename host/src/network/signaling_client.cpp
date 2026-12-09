@@ -1,4 +1,5 @@
 #include "network/signaling_client.h"
+#include "signaling_message.h"
 
 SignalingClient::SignalingClient(std::string url) : serverUrl_(std::move(url)) {
     ws_ = std::make_shared<rtc::WebSocket>();
@@ -14,8 +15,7 @@ void SignalingClient::Connect() {
     auto callbacks = std::make_shared<SessionGate>();
     callbacks_.store(callbacks);
     ws_->onOpen(SessionGate::Guard(callbacks, [this]() {
-        json regMsg = {{"type", "register"}, {"role", "host"}};
-        ws_->send(regMsg.dump());
+        ws_->send(MakeSignalingRegistration("host").dump());
         if (onStateChange_) {
             onStateChange_(true);
         }

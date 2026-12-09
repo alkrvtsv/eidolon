@@ -39,6 +39,12 @@ public:
     void ReleaseAllKeys();
 
 private:
+    template <typename Message>
+    void SendInput(const Message& message) {
+        const auto bytes = WriteProtocolMessage(message);
+        inputCallback_(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+    }
+
     static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
 
     SDL_Window* window_{nullptr};

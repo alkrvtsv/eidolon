@@ -2,12 +2,9 @@
 
 #include "session_execution.h"
 #include <rtc/rtc.hpp>
-#include <nlohmann/json.hpp>
 #include <string>
 #include <memory>
 #include <functional>
-
-using json = nlohmann::json;
 
 class SignalingClient {
 public:

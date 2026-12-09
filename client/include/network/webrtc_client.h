@@ -29,6 +29,7 @@ public:
     void Shutdown() noexcept;
 
     void ProcessSignalingMessage(const std::string& msg);
+    void OnSignalingDisconnected();
     void SendInputData(const uint8_t* data, size_t size);
     void SendClientConfig(const ClientConfigMessage& config);
     void NotifyFrameDropped();
@@ -92,6 +93,8 @@ private:
     std::atomic<bool> connected_{false};
     bool hasRemoteDescription_{false};
     bool restartRequested_{false};
+    bool signalingClosed_{false};
+    std::string signalingSessionId_;
     std::vector<rtc::Candidate> pendingCandidates_;
 
     ClientConfigMessage pendingConfig_{};

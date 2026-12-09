@@ -5,8 +5,6 @@
 #include <iostream>
 #include <windows.h>
 
-using json = nlohmann::json;
-
 WebRTCStreamer::WebRTCStreamer() {
     rtpPacketBuffer_.resize(ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES);
     lastBitrateIncreaseTime_ = std::chrono::steady_clock::now();
@@ -17,12 +15,14 @@ WebRTCStreamer::~WebRTCStreamer() noexcept {
 }
 
 bool WebRTCStreamer::Initialize() {
+    signalingClosed_ = false;
     sessionExecutor_.Start([this] { CloseSession(); });
     return true;
 }
 
-void WebRTCStreamer::CreatePeerConnection() {
+void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
     CloseSession();
+    signalingSessionId_ = sessionId;
     auto session = std::make_shared<SessionGate>();
 
     rtc::Configuration config;
@@ -34,14 +34,17 @@ void WebRTCStreamer::CreatePeerConnection() {
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
         std::cout << "[WebRTC Host] Local Description (" << desc.typeString() << ") -> Signaling" << std::endl;
         if (signalingSend_) {
-            json msg = { {"type", desc.typeString()}, {"sdp", std::string(desc)} };
+            auto msg = MakeSessionMessage(desc.typeString(), signalingSessionId_);
+            msg["sdp"] = std::string(desc);
             signalingSend_(msg.dump());
         }
     }));
 
     pc_->onLocalCandidate(sessionExecutor_.Bind(session, [this](rtc::Candidate cand) {
         if (signalingSend_) {
-            json msg = { {"type", "ice_candidate"}, {"candidate", cand.candidate()}, {"sdpMid", cand.mid()} };
+            auto msg = MakeSessionMessage("ice_candidate", signalingSessionId_);
+            msg["candidate"] = cand.candidate();
+            msg["sdpMid"] = cand.mid();
             signalingSend_(msg.dump());
         }
     }));
@@ -138,7 +141,7 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
     });
     controlChannel_->onMessage([dispatchControl = std::move(dispatchControl)](std::variant<rtc::binary, std::string> data) {
         if (auto* bin = std::get_if<rtc::binary>(&data); bin && !bin->empty() &&
-            bin->size() <= sizeof(ClientConfigMessage)) {
+            bin->size() <= PROTOCOL_MESSAGE_SIZE<ClientConfigMessage>) {
             dispatchControl(std::move(*bin));
         }
     });
@@ -147,14 +150,14 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
 void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
     switch (static_cast<MessageType>(bytes.front())) {
     case MessageType::ControlCommand:
-        if (const auto command = ReadPackedMessage<ControlCommandMessage>(bytes);
+        if (const auto command = ReadProtocolMessage<ControlCommandMessage>(bytes);
             command && controlCallback_ &&
             (command->command == ControlCommandType::RequestIDR || command->command == ControlCommandType::KeepAlive)) {
             controlCallback_(command->command);
         }
         break;
     case MessageType::ClientConfig:
-        if (const auto config = ReadPackedMessage<ClientConfigMessage>(bytes);
+        if (const auto config = ReadProtocolMessage<ClientConfigMessage>(bytes);
             config && config->width > 0 && config->height > 0 && config->maxBitrateKbps <= ProtocolLimits::MAX_BITRATE_KBPS) {
             if (config->maxBitrateKbps > 0) {
                 maxBitrateBps_ = config->maxBitrateKbps * 1000;
@@ -166,12 +169,12 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
         }
         break;
     case MessageType::NetworkFeedback:
-        if (const auto feedback = ReadPackedMessage<NetworkFeedbackMessage>(bytes)) {
+        if (const auto feedback = ReadProtocolMessage<NetworkFeedbackMessage>(bytes)) {
             OnNetworkFeedback(*feedback);
         }
         break;
     case MessageType::NackRequest:
-        if (const auto nack = ReadPackedMessage<NackMessage>(bytes);
+        if (const auto nack = ReadProtocolMessage<NackMessage>(bytes);
             nack && nack->count > 0 && nack->count <= ProtocolLimits::NACK_PACKETS) {
             RetransmitPackets(*nack);
         }
@@ -191,6 +194,7 @@ void WebRTCStreamer::CloseSession() noexcept {
         session->Retire();
     }
     hasRemoteDescription_ = false;
+    signalingSessionId_.clear();
     pendingCandidates_.clear();
     retransmitBuffer_.clear();
 
@@ -206,21 +210,52 @@ void WebRTCStreamer::ProcessSignalingMessage(const std::string& msg) {
     sessionExecutor_.Bind([this](std::string message) { HandleSignalingMessage(message); })(msg);
 }
 
+void WebRTCStreamer::OnSignalingDisconnected() {
+    sessionExecutor_.Bind([this] {
+        signalingClosed_ = true;
+        CloseSession();
+    })();
+}
+
 void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
+    if (signalingClosed_) return;
     try {
         const auto data = ParseSignalingMessage(msg);
         const auto* type = FindSignalingString(data, "type");
         if (!type) return;
 
-        if (*type == "start_session" || *type == "restart") {
-            std::cout << "[WebRTC Host] " << *type << " -> Starting session" << std::endl;
+        if (*type == "protocol_error") {
+            std::cerr << "[WebRTC Host] Signaling rejected the protocol version or stream profile" << std::endl;
+            CloseSession();
+            return;
+        }
+        if (!UsesSupportedProtocol(data)) {
+            if (*type == "start_session") {
+                std::cerr << "[WebRTC Host] Unsupported signaling protocol version" << std::endl;
+            }
+            return;
+        }
+        const auto* sessionId = FindSignalingSessionId(data);
+        if (!sessionId) return;
+
+        if (*type == "start_session") {
+            if (!UsesSupportedProfile(data)) {
+                std::cerr << "[WebRTC Host] Unsupported stream profile" << std::endl;
+                return;
+            }
+            if (*sessionId == signalingSessionId_) return;
+            std::cout << "[WebRTC Host] Starting negotiated session" << std::endl;
             try {
-                CreatePeerConnection();
+                CreatePeerConnection(*sessionId);
             } catch (...) {
                 CloseSession();
                 throw;
             }
-        } else if (*type == "answer" && pc_) {
+        } else if (*sessionId != signalingSessionId_) {
+            return;
+        } else if (*type == "end_session") {
+            CloseSession();
+        } else if (*type == "answer" && pc_ && !hasRemoteDescription_) {
             const auto* sdp = FindSignalingString(data, "sdp");
             if (!sdp || sdp->empty()) return;
             rtc::Description answer(*sdp, *type);
@@ -427,14 +462,11 @@ void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint
     if (!operation || !peerConnected_ || !cursorChannel_ || !cursorChannel_->isOpen()) return;
 
     try {
-        size_t totalSize = sizeof(CursorShapeMessage) + shape.dataSize;
-        if (totalSize > ProtocolLimits::CURSOR_MESSAGE_BYTES) return;
-
-        rtc::binary payload(totalSize);
-        std::memcpy(payload.data(), &shape, sizeof(CursorShapeMessage));
-        if (data && shape.dataSize > 0) {
-            std::memcpy(payload.data() + sizeof(CursorShapeMessage), data, shape.dataSize);
-        }
+        if (!data || !IsValidCursorShape(shape, shape.dataSize)) return;
+        const auto header = WriteProtocolMessage(shape);
+        rtc::binary payload(header.size() + shape.dataSize);
+        std::memcpy(payload.data(), header.data(), header.size());
+        std::memcpy(payload.data() + header.size(), data, shape.dataSize);
         cursorChannel_->send(std::move(payload));
     } catch (...) {}
 }
@@ -444,10 +476,7 @@ void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
     if (!operation || !peerConnected_ || !cursorChannel_ || !cursorChannel_->isOpen()) return;
 
     try {
-        rtc::binary payload(
-            reinterpret_cast<const std::byte*>(&pos),
-            reinterpret_cast<const std::byte*>(&pos) + sizeof(CursorPositionMessage)
-        );
-        cursorChannel_->send(std::move(payload));
+        const auto bytes = WriteProtocolMessage(pos);
+        cursorChannel_->send(rtc::binary(bytes.begin(), bytes.end()));
     } catch (...) {}
 }

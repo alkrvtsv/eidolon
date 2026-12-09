@@ -1,13 +1,15 @@
 #pragma once
 
+#include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <type_traits>
-
-#pragma pack(push, 1)
+#include <utility>
 
 enum class MessageType : uint8_t {
     InputMouseRelative = 1,
@@ -27,30 +29,40 @@ struct MouseRelativeMessage {
     MessageType type{MessageType::InputMouseRelative};
     int32_t deltaX{0};
     int32_t deltaY{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseRelativeMessage::type, &MouseRelativeMessage::deltaX,
+                                                   &MouseRelativeMessage::deltaY);
 };
 
 struct MouseAbsoluteMessage {
     MessageType type{MessageType::InputMouseAbsolute};
     uint16_t x{0};
     uint16_t y{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseAbsoluteMessage::type, &MouseAbsoluteMessage::x,
+                                                   &MouseAbsoluteMessage::y);
 };
 
 struct MouseButtonMessage {
     MessageType type{MessageType::InputMouseButton};
     uint8_t button{0};
     uint8_t pressed{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseButtonMessage::type, &MouseButtonMessage::button,
+                                                   &MouseButtonMessage::pressed);
 };
 
 struct MouseWheelMessage {
     MessageType type{MessageType::InputMouseWheel};
     int32_t deltaX{0};
     int32_t deltaY{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&MouseWheelMessage::type, &MouseWheelMessage::deltaX,
+                                                   &MouseWheelMessage::deltaY);
 };
 
 struct KeyboardMessage {
     MessageType type{MessageType::InputKeyboard};
     uint16_t vkCode{0};
     uint8_t pressed{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&KeyboardMessage::type, &KeyboardMessage::vkCode,
+                                                   &KeyboardMessage::pressed);
 };
 
 struct CursorPositionMessage {
@@ -58,6 +70,8 @@ struct CursorPositionMessage {
     int32_t x{0};
     int32_t y{0};
     uint8_t visible{1};
+    static constexpr auto WIRE_FIELDS = std::tuple(&CursorPositionMessage::type, &CursorPositionMessage::x,
+                                                   &CursorPositionMessage::y, &CursorPositionMessage::visible);
 };
 
 struct CursorShapeMessage {
@@ -67,6 +81,9 @@ struct CursorShapeMessage {
     int32_t hotspotX{0};
     int32_t hotspotY{0};
     uint32_t dataSize{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&CursorShapeMessage::type, &CursorShapeMessage::width,
+                                                   &CursorShapeMessage::height, &CursorShapeMessage::hotspotX,
+                                                   &CursorShapeMessage::hotspotY, &CursorShapeMessage::dataSize);
 };
 
 enum class ControlCommandType : uint8_t {
@@ -77,6 +94,7 @@ enum class ControlCommandType : uint8_t {
 struct ControlCommandMessage {
     MessageType type{MessageType::ControlCommand};
     ControlCommandType command{ControlCommandType::RequestIDR};
+    static constexpr auto WIRE_FIELDS = std::tuple(&ControlCommandMessage::type, &ControlCommandMessage::command);
 };
 
 struct ClientConfigMessage {
@@ -85,6 +103,9 @@ struct ClientConfigMessage {
     uint32_t height{1080};
     uint32_t refreshRate{60};
     uint32_t maxBitrateKbps{35000};
+    static constexpr auto WIRE_FIELDS = std::tuple(&ClientConfigMessage::type, &ClientConfigMessage::width,
+                                                   &ClientConfigMessage::height, &ClientConfigMessage::refreshRate,
+                                                   &ClientConfigMessage::maxBitrateKbps);
 };
 
 struct NetworkFeedbackMessage {
@@ -92,14 +113,16 @@ struct NetworkFeedbackMessage {
     uint32_t receivedPackets{0};
     uint32_t lostPackets{0};
     uint32_t frameJitterMs{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&NetworkFeedbackMessage::type, &NetworkFeedbackMessage::receivedPackets,
+                                                   &NetworkFeedbackMessage::lostPackets, &NetworkFeedbackMessage::frameJitterMs);
 };
 
 struct NackMessage {
     MessageType type{MessageType::NackRequest};
     uint16_t firstSeq{0};
     uint16_t count{0};
+    static constexpr auto WIRE_FIELDS = std::tuple(&NackMessage::type, &NackMessage::firstSeq, &NackMessage::count);
 };
-#pragma pack(pop)
 
 namespace ProtocolLimits {
 
@@ -117,14 +140,62 @@ inline constexpr uint32_t MAX_BITRATE_KBPS = (std::numeric_limits<uint32_t>::max
 
 }
 
+namespace ProtocolDetail {
+
+template <typename Field>
+constexpr void WriteField(std::byte*& output, Field value) noexcept {
+    if constexpr (std::is_enum_v<Field>) {
+        WriteField(output, static_cast<std::underlying_type_t<Field>>(value));
+    } else {
+        const uint64_t bits = std::bit_cast<std::make_unsigned_t<Field>>(value);
+        for (std::size_t offset = 0; offset < sizeof(Field); ++offset) {
+            *output++ = static_cast<std::byte>((bits >> (offset * 8)) & 0xFF);
+        }
+    }
+}
+
+template <typename Field>
+constexpr void ReadField(const uint8_t*& input, Field& value) noexcept {
+    if constexpr (std::is_enum_v<Field>) {
+        std::underlying_type_t<Field> underlying{};
+        ReadField(input, underlying);
+        value = static_cast<Field>(underlying);
+    } else {
+        uint64_t bits = 0;
+        for (std::size_t offset = 0; offset < sizeof(Field); ++offset) {
+            bits |= static_cast<uint64_t>(*input++) << (offset * 8);
+        }
+        value = std::bit_cast<Field>(static_cast<std::make_unsigned_t<Field>>(bits));
+    }
+}
+
+}
+
 template <typename Message>
-std::optional<Message> ReadPackedMessage(std::span<const uint8_t> bytes) noexcept {
-    static_assert(std::is_trivially_copyable_v<Message>);
+inline constexpr std::size_t PROTOCOL_MESSAGE_SIZE = std::apply([](auto... field) {
+    return (sizeof(std::declval<Message>().*field) + ...);
+}, Message::WIRE_FIELDS);
+
+template <typename Message>
+constexpr auto WriteProtocolMessage(const Message& message) noexcept {
+    std::array<std::byte, PROTOCOL_MESSAGE_SIZE<Message>> bytes{};
+    auto* output = bytes.data();
+    std::apply([&](auto... field) {
+        (ProtocolDetail::WriteField(output, message.*field), ...);
+    }, Message::WIRE_FIELDS);
+    return bytes;
+}
+
+template <typename Message>
+constexpr std::optional<Message> ReadProtocolMessage(std::span<const uint8_t> bytes) noexcept {
     Message message{};
-    if (bytes.size() != sizeof(Message) || bytes.front() != static_cast<uint8_t>(message.type)) {
+    if (bytes.size() != PROTOCOL_MESSAGE_SIZE<Message> || bytes.front() != static_cast<uint8_t>(message.type)) {
         return std::nullopt;
     }
-    std::memcpy(&message, bytes.data(), sizeof(Message));
+    const auto* input = bytes.data();
+    std::apply([&](auto... field) {
+        (ProtocolDetail::ReadField(input, message.*field), ...);
+    }, Message::WIRE_FIELDS);
     return message;
 }
 
@@ -132,5 +203,5 @@ inline bool IsValidCursorShape(const CursorShapeMessage& shape, std::size_t payl
     return shape.width > 0 && shape.width <= ProtocolLimits::CURSOR_SIDE &&
            shape.height > 0 && shape.height <= ProtocolLimits::CURSOR_SIDE &&
            payloadSize == shape.dataSize && payloadSize == shape.width * shape.height * 4 &&
-           payloadSize <= ProtocolLimits::CURSOR_MESSAGE_BYTES - sizeof(CursorShapeMessage);
+           payloadSize <= ProtocolLimits::CURSOR_MESSAGE_BYTES - PROTOCOL_MESSAGE_SIZE<CursorShapeMessage>;
 }
