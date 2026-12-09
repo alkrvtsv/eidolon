@@ -1,5 +1,6 @@
 #pragma once
 
+#include "session_execution.h"
 #include <rtc/rtc.hpp>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -28,6 +29,7 @@ public:
 private:
     std::string serverUrl_;
     std::shared_ptr<rtc::WebSocket> ws_;
+    std::atomic<std::shared_ptr<SessionGate>> callbacks_;
     std::function<void(const std::string&)> onMessageReceived_;
     std::function<void(bool)> onStateChange_;
 };

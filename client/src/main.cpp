@@ -407,13 +407,14 @@ int main(int argc, char* argv[]) {
     });
 
     rtc::WebSocket ws;
-    ws.onOpen([&]() {
+    auto signalingCallbacks = std::make_shared<SessionGate>();
+    ws.onOpen(SessionGate::Guard(signalingCallbacks, [&]() {
         std::cout << "[Client WS] Connected, registering as client..." << std::endl;
         json reg = { {"type", "register"}, {"role", "client"} };
         ws.send(reg.dump());
-    });
+    }));
 
-    ws.onMessage([&](std::variant<rtc::binary, std::string> data) {
+    ws.onMessage(SessionGate::Guard(signalingCallbacks, [&](std::variant<rtc::binary, std::string> data) {
         if (std::holds_alternative<std::string>(data)) {
             client.ProcessSignalingMessage(std::get<std::string>(data));
         } else if (std::holds_alternative<rtc::binary>(data)) {
@@ -421,7 +422,7 @@ int main(int argc, char* argv[]) {
             std::string str(reinterpret_cast<const char*>(bin.data()), bin.size());
             client.ProcessSignalingMessage(str);
         }
-    });
+    }));
 
     client.SetSignalingSender([&](const std::string& msg) {
         if (ws.isOpen()) ws.send(msg);
@@ -510,12 +511,15 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    signalingCallbacks->Retire();
+    ws.resetCallbacks();
+    client.Shutdown();
+    ws.close();
+
     if (videoEvent) {
         CloseHandle(videoEvent);
     }
 
-    ws.close();
-    client.Shutdown();
     audioPlayer.Shutdown();
     decoder.Shutdown();
     renderer.Shutdown();

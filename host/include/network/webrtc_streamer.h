@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "session_execution.h"
 #include <rtc/rtc.hpp>
 #include <memory>
 #include <functional>
@@ -20,7 +21,6 @@ public:
     bool Initialize();
     void Shutdown() noexcept;
 
-    void StartSession();
     void ProcessSignalingMessage(const std::string& msg);
     
     bool SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs = 0);
@@ -48,7 +48,9 @@ public:
 
 private:
     void CreatePeerConnection();
-    void SetupDataChannels();
+    void CloseSession() noexcept;
+    void HandleSignalingMessage(const std::string& msg);
+    void SetupDataChannels(const std::shared_ptr<SessionGate>& session);
     void SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp);
     void OnNetworkFeedback(const NetworkFeedbackMessage& fb);
     void RetransmitPackets(const NackMessage& nack);
@@ -70,7 +72,8 @@ private:
     std::shared_ptr<rtc::DataChannel> cursorChannel_;
     std::shared_ptr<rtc::DataChannel> controlChannel_;
 
-    std::vector<uint8_t> cursorPayloadBuffer_;
+    SessionExecutor sessionExecutor_;
+    std::atomic<std::shared_ptr<SessionGate>> session_;
     std::vector<uint8_t> rtpPacketBuffer_;
     std::atomic<bool> peerConnected_{false};
     bool hasRemoteDescription_{false};

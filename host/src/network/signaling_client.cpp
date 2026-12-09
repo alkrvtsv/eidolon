@@ -2,34 +2,6 @@
 
 SignalingClient::SignalingClient(std::string url) : serverUrl_(std::move(url)) {
     ws_ = std::make_shared<rtc::WebSocket>();
-
-    ws_->onOpen([this]() {
-        json regMsg = {{"type", "register"}, {"role", "host"}};
-        ws_->send(regMsg.dump());
-        if (onStateChange_) {
-            onStateChange_(true);
-        }
-    });
-
-    ws_->onMessage([this](std::variant<rtc::binary, std::string> data) {
-        if (std::holds_alternative<std::string>(data)) {
-            if (onMessageReceived_) {
-                onMessageReceived_(std::get<std::string>(data));
-            }
-        }
-    });
-
-    ws_->onClosed([this]() {
-        if (onStateChange_) {
-            onStateChange_(false);
-        }
-    });
-
-    ws_->onError([this](const std::string&) {
-        if (onStateChange_) {
-            onStateChange_(false);
-        }
-    });
 }
 
 SignalingClient::~SignalingClient() noexcept {
@@ -37,19 +9,52 @@ SignalingClient::~SignalingClient() noexcept {
 }
 
 void SignalingClient::Connect() {
-    if (ws_) {
-        ws_->open(serverUrl_);
-    }
+    if (callbacks_.load()) return;
+
+    auto callbacks = std::make_shared<SessionGate>();
+    callbacks_.store(callbacks);
+    ws_->onOpen(SessionGate::Guard(callbacks, [this]() {
+        json regMsg = {{"type", "register"}, {"role", "host"}};
+        ws_->send(regMsg.dump());
+        if (onStateChange_) {
+            onStateChange_(true);
+        }
+    }));
+
+    ws_->onMessage(SessionGate::Guard(callbacks, [this](std::variant<rtc::binary, std::string> data) {
+        if (std::holds_alternative<std::string>(data)) {
+            if (onMessageReceived_) {
+                onMessageReceived_(std::get<std::string>(data));
+            }
+        }
+    }));
+
+    ws_->onClosed(SessionGate::Guard(callbacks, [this]() {
+        if (onStateChange_) {
+            onStateChange_(false);
+        }
+    }));
+
+    ws_->onError(SessionGate::Guard(callbacks, [this](const std::string&) {
+        if (onStateChange_) {
+            onStateChange_(false);
+        }
+    }));
+
+    ws_->open(serverUrl_);
 }
 
 void SignalingClient::Disconnect() noexcept {
-    if (ws_) {
+    if (auto callbacks = callbacks_.exchange(nullptr)) {
+        callbacks->Retire();
+        ws_->resetCallbacks();
         ws_->close();
     }
 }
 
 void SignalingClient::SendText(const std::string& message) {
-    if (ws_ && ws_->isOpen()) {
+    SessionGate::Operation operation(callbacks_.load());
+    if (operation && ws_->isOpen()) {
         ws_->send(message);
     }
 }

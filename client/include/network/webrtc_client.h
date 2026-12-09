@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "session_execution.h"
 #include <rtc/rtc.hpp>
 #include <memory>
 #include <functional>
@@ -22,9 +23,7 @@ public:
     void ProcessSignalingMessage(const std::string& msg);
     void SendInputData(const uint8_t* data, size_t size);
     void SendClientConfig(const ClientConfigMessage& config);
-    void RequestIDR();
     void NotifyFrameDropped();
-    void SendNack(uint16_t firstSeq, uint16_t count);
 
     void SetSignalingSender(std::function<void(const std::string&)> callback) {
         signalingSend_ = std::move(callback);
@@ -54,7 +53,7 @@ public:
         return recentLossRatePct_.load(std::memory_order_relaxed);
     }
     uint64_t GetTotalLostPackets() const noexcept {
-        return lostPacketCount_;
+        return lostPacketCount_.load(std::memory_order_relaxed);
     }
 
 private:
@@ -63,7 +62,12 @@ private:
     void ProcessOrderedPacket(const uint8_t* data, size_t size);
     void DispatchAssembledFrame();
     void CheckAndSendFeedback();
+    void HandleSignalingMessage(const std::string& msg);
+    void ApplyClientConfig(const ClientConfigMessage& config);
+    void CloseSession() noexcept;
     void RecreatePeerConnection();
+    void RequestIDR();
+    void SendNack(uint16_t firstSeq, uint16_t count);
     bool ContainsKeyframeNal() const;
 
     static bool SequenceLessThan(uint16_t s1, uint16_t s2) noexcept {
@@ -79,14 +83,15 @@ private:
     std::shared_ptr<rtc::PeerConnection> pc_;
     std::shared_ptr<rtc::Track> videoTrack_;
 
-    std::shared_ptr<rtc::DataChannel> inputChannel_;
+    std::atomic<std::shared_ptr<rtc::DataChannel>> inputChannel_;
     std::shared_ptr<rtc::DataChannel> audioChannel_;
     std::shared_ptr<rtc::DataChannel> cursorChannel_;
-    std::shared_ptr<rtc::DataChannel> controlChannel_;
+    std::atomic<std::shared_ptr<rtc::DataChannel>> controlChannel_;
 
+    SessionExecutor sessionExecutor_;
+    std::atomic<std::shared_ptr<SessionGate>> session_;
     std::atomic<bool> connected_{false};
     bool hasRemoteDescription_{false};
-    uint64_t peerConnectionGeneration_{0};
     bool restartRequested_{false};
     std::vector<std::pair<std::string, std::string>> pendingCandidates_;
 
@@ -110,7 +115,7 @@ private:
     std::chrono::steady_clock::time_point lastIdrRequestTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
     static constexpr int64_t kIdrWaitSafetyMs = 2000;
-    uint64_t lostPacketCount_{0};
+    std::atomic<uint64_t> lostPacketCount_{0};
 
     uint32_t periodReceivedPackets_{0};
     uint32_t periodLostPackets_{0};

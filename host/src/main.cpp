@@ -206,6 +206,12 @@ int main() {
         }
         std::cout << "[Host] Initial desktop frame captured OK!" << std::endl;
 
+        auto stopNetwork = [&](WebRTCStreamer* activeStreamer) noexcept {
+            signaling.Disconnect();
+            audioCapturer.Stop();
+            activeStreamer->Shutdown();
+        };
+        const std::unique_ptr<WebRTCStreamer, decltype(stopNetwork)> networkScope(&streamer, stopNetwork);
         signaling.Connect();
         audioCapturer.Start();
         std::cout << "[Host] Pipeline ready and running..." << std::endl;
