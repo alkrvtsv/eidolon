@@ -28,3 +28,7 @@ vcpkg/
 vcpkg_installed/
 signaling/config/local_*.json
 *.bat
+AGENTS.md
+EIDOLON_HANDOFF.md
+EIDOLON_REGULATIONS.md
+EIDOLON_ROADMAP.md
