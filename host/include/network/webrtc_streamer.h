@@ -34,6 +34,9 @@ public:
     void SetInputCallback(std::function<void(const uint8_t* data, size_t size)> callback) {
         inputCallback_ = std::move(callback);
     }
+    void SetInputResetCallback(std::function<void()> callback) {
+        inputResetCallback_ = std::move(callback);
+    }
     void SetControlCallback(std::function<void(ControlCommandType)> callback) {
         controlCallback_ = std::move(callback);
     }
@@ -49,6 +52,7 @@ public:
 private:
     void CreatePeerConnection();
     void CloseSession() noexcept;
+    void SetPeerConnected(bool connected);
     void HandleSignalingMessage(const std::string& msg);
     void SetupDataChannels(const std::shared_ptr<SessionGate>& session);
     void SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp);
@@ -76,6 +80,7 @@ private:
     std::atomic<std::shared_ptr<SessionGate>> session_;
     std::vector<uint8_t> rtpPacketBuffer_;
     std::atomic<bool> peerConnected_{false};
+    std::mutex inputMutex_;
     bool hasRemoteDescription_{false};
     std::vector<std::pair<std::string, std::string>> pendingCandidates_;
 
@@ -89,6 +94,7 @@ private:
 
     std::function<void(const std::string&)> signalingSend_;
     std::function<void(const uint8_t* data, size_t size)> inputCallback_;
+    std::function<void()> inputResetCallback_;
     std::function<void(ControlCommandType)> controlCallback_;
     std::function<void(const ClientConfigMessage&)> clientConfigCallback_;
     std::function<void(uint32_t)> bitrateChangeCallback_;

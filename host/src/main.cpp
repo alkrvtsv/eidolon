@@ -18,21 +18,65 @@
 
 #pragma comment(lib, "winmm.lib")
 
+namespace {
+
+std::atomic<bool> stopRequested{false};
+
+BOOL WINAPI HandleConsoleControl(DWORD controlType) {
+    if (controlType != CTRL_C_EVENT) {
+        return FALSE;
+    }
+    stopRequested.store(true, std::memory_order_relaxed);
+    return TRUE;
+}
+
+class HostRuntime {
+public:
+    HostRuntime() : consoleHandlerRegistered_(SetConsoleCtrlHandler(HandleConsoleControl, TRUE) != FALSE),
+                    previousExecutionState_(SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)),
+                    timerPeriodActive_(timeBeginPeriod(1) == TIMERR_NOERROR) {}
+
+    ~HostRuntime() {
+        if (timerPeriodActive_) {
+            timeEndPeriod(1);
+        }
+        if (previousExecutionState_) {
+            SetThreadExecutionState(previousExecutionState_);
+        }
+        if (consoleHandlerRegistered_) {
+            SetConsoleCtrlHandler(HandleConsoleControl, FALSE);
+        }
+    }
+
+    HostRuntime(const HostRuntime&) = delete;
+    HostRuntime& operator=(const HostRuntime&) = delete;
+
+    bool HasConsoleHandler() const noexcept { return consoleHandlerRegistered_; }
+
+private:
+    bool consoleHandlerRegistered_;
+    EXECUTION_STATE previousExecutionState_;
+    bool timerPeriodActive_;
+};
+
+}
+
 int main() {
     try {
         rtc::InitLogger(rtc::LogLevel::Warning);
 
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        HostRuntime runtime;
+        if (!runtime.HasConsoleHandler()) {
+            std::cerr << "[Host WARNING] Console stop handler registration failed" << std::endl;
+        }
 
         MMCSSScopedTask mmcss(L"Games");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        timeBeginPeriod(1);
 
         std::cout << "[Host] Initializing DXGI Capturer..." << std::endl;
         DXGICapturer capturer;
         if (!capturer.Initialize()) {
             std::cerr << "[Host ERROR] Capturer failed!" << std::endl;
-            timeEndPeriod(1);
             return -1;
         }
         std::cout << "[Host] Capturer OK: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
@@ -40,7 +84,6 @@ int main() {
         D3D11VideoProcessorConverter converter;
         if (!converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight())) {
             std::cerr << "[Host ERROR] Converter failed!" << std::endl;
-            timeEndPeriod(1);
             return -1;
         }
 
@@ -64,7 +107,6 @@ int main() {
         NVENCEncoder encoder;
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
             std::cerr << "[Host ERROR] NVENC Init failed!" << std::endl;
-            timeEndPeriod(1);
             return -1;
         }
 
@@ -81,7 +123,6 @@ int main() {
         WebRTCStreamer streamer;
         if (!streamer.Initialize()) {
             std::cerr << "[Host ERROR] WebRTC Init failed!" << std::endl;
-            timeEndPeriod(1);
             return -1;
         }
 
@@ -150,6 +191,9 @@ int main() {
                 inputInjector.InjectKeyboard(msg->vkCode, msg->pressed != 0);
             }
         });
+        streamer.SetInputResetCallback([&]() noexcept {
+            inputInjector.ReleaseAll();
+        });
 
         std::atomic<uint64_t> sentFrames{0};
         std::atomic<uint64_t> currentCaptureTimestampUs{0};
@@ -181,11 +225,9 @@ int main() {
             streamer.SendCursorPosition(pos);
         });
 
-        bool wasPeerConnected = false;
-
         bool hasInitialFrame = false;
         std::cout << "[Host] Waiting for initial desktop frame..." << std::endl;
-        while (!hasInitialFrame) {
+        while (!hasInitialFrame && !stopRequested.load(std::memory_order_relaxed)) {
             ID3D11Texture2D* capturedTexture = nullptr;
             CaptureStatus status = capturer.AcquireFrame(&capturedTexture, 50);
             if (status == CaptureStatus::Success && capturedTexture) {
@@ -204,12 +246,15 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }
+        if (stopRequested.load(std::memory_order_relaxed)) {
+            return 0;
+        }
         std::cout << "[Host] Initial desktop frame captured OK!" << std::endl;
 
         auto stopNetwork = [&](WebRTCStreamer* activeStreamer) noexcept {
             signaling.Disconnect();
-            audioCapturer.Stop();
             activeStreamer->Shutdown();
+            audioCapturer.Stop();
         };
         const std::unique_ptr<WebRTCStreamer, decltype(stopNetwork)> networkScope(&streamer, stopNetwork);
         signaling.Connect();
@@ -220,15 +265,7 @@ int main() {
         auto lastEncodeTime = std::chrono::steady_clock::now();
         auto lastAnomalyReportTime = std::chrono::steady_clock::now();
 
-        while (true) {
-
-            bool isNowConnected = streamer.IsPeerConnected();
-            if (wasPeerConnected && !isNowConnected) {
-                std::cout << "[Host] Peer disconnected -> releasing all keys" << std::endl;
-                inputInjector.ReleaseAll();
-            }
-            wasPeerConnected = isNowConnected;
-
+        while (!stopRequested.load(std::memory_order_relaxed)) {
             if (streamer.IsPeerConnected()) {
                 auto currentMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -281,8 +318,11 @@ int main() {
                 std::cout << "[Host WARNING] DXGI Access Lost -> Reinitializing pipeline..." << std::endl;
                 capturer.Shutdown();
 
-                while (!capturer.Initialize()) {
+                while (!stopRequested.load(std::memory_order_relaxed) && !capturer.Initialize()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+                if (stopRequested.load(std::memory_order_relaxed)) {
+                    break;
                 }
 
                 std::cout << "[Host] Desktop restored: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
@@ -339,7 +379,6 @@ int main() {
             }
         }
 
-        timeEndPeriod(1);
     } catch (const std::exception& e) {
         std::cerr << "[Host FATAL] Exception: " << e.what() << std::endl;
     } catch (...) {

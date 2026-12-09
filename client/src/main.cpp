@@ -12,6 +12,7 @@
 #include <rtc/rtc.hpp>
 #include <iostream>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,7 +20,6 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <windows.h>
 
 using json = nlohmann::json;
@@ -46,10 +46,29 @@ static void EnableHighDPI() {
 
 struct CursorShapeEventData {
     CursorShapeMessage shape;
-    uint8_t* pixels;
+    std::vector<uint8_t> pixels;
 };
 
-int main(int argc, char* argv[]) {
+template <typename T>
+static void PushOwnedEvent(Uint32 eventType, std::unique_ptr<T> data) {
+    auto* payload = data.release();
+    SDL_Event event{};
+    event.type = eventType;
+    event.user.data1 = payload;
+    if (SDL_PushEvent(&event) != 1) {
+        delete payload;
+    }
+}
+
+class SdlRuntime {
+public:
+    SdlRuntime() = default;
+    ~SdlRuntime() { SDL_Quit(); }
+    SdlRuntime(const SdlRuntime&) = delete;
+    SdlRuntime& operator=(const SdlRuntime&) = delete;
+};
+
+int main(int argc, char* argv[]) try {
     EnableHighDPI();
     rtc::InitLogger(rtc::LogLevel::Warning);
 
@@ -67,6 +86,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "[Client ERROR] SDL_Init failed" << std::endl;
         return -1;
     }
+    const SdlRuntime sdl;
 
     SDL_DisplayMode dm = {};
     uint32_t screenWidth = 1920;
@@ -86,12 +106,16 @@ int main(int argc, char* argv[]) {
               << " @" << screenRefreshRate << "Hz" << std::endl;
 
     Uint32 cursorShapeEventId = SDL_RegisterEvents(2);
+    if (cursorShapeEventId == static_cast<Uint32>(-1)) {
+        std::cerr << "[Client ERROR] SDL_RegisterEvents failed" << std::endl;
+        return -1;
+    }
     Uint32 cursorPositionEventId = cursorShapeEventId + 1;
 
     uint32_t windowWidth = screenWidth;
     uint32_t windowHeight = screenHeight;
 
-    SDL_Window* window = SDL_CreateWindow(
+    auto* window = SDL_CreateWindow(
         "Eidolon Stream Client",
         SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED,
@@ -102,9 +126,9 @@ int main(int argc, char* argv[]) {
 
     if (!window) {
         std::cerr << "[Client ERROR] SDL_CreateWindow failed" << std::endl;
-        SDL_Quit();
         return -1;
     }
+    const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> windowOwner(window, SDL_DestroyWindow);
 
     SDL_SysWMinfo wmInfo;
     SDL_VERSION(&wmInfo.version);
@@ -119,17 +143,12 @@ int main(int argc, char* argv[]) {
     D3D11Renderer renderer;
     if (!renderer.Initialize(hwnd, windowWidth, windowHeight)) {
         std::cerr << "[Client ERROR] Renderer Init Failed" << std::endl;
-        SDL_DestroyWindow(window);
-        SDL_Quit();
         return -1;
     }
 
     FFmpegD3D11VADecoder decoder;
     if (!decoder.Initialize(renderer.GetDevice(), renderer.GetContext())) {
         std::cerr << "[Client ERROR] Decoder Init Failed" << std::endl;
-        renderer.Shutdown();
-        SDL_DestroyWindow(window);
-        SDL_Quit();
         return -1;
     }
 
@@ -145,10 +164,6 @@ int main(int argc, char* argv[]) {
     WebRTCClient client;
     if (!client.Initialize()) {
         std::cerr << "[Client ERROR] WebRTC Init Failed" << std::endl;
-        decoder.Shutdown();
-        renderer.Shutdown();
-        SDL_DestroyWindow(window);
-        SDL_Quit();
         return -1;
     }
 
@@ -222,6 +237,11 @@ int main(int argc, char* argv[]) {
     SPSCQueue<EncodedVideoPacket, 32> videoQueue;
     std::atomic<uint64_t> recoveryGeneration{0};
     HANDLE videoEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!videoEvent) {
+        std::cerr << "[Client ERROR] CreateEventW failed: " << GetLastError() << std::endl;
+        return -1;
+    }
+    const std::unique_ptr<void, decltype(&CloseHandle)> videoEventOwner(videoEvent, CloseHandle);
     std::atomic<bool> renderRunning{true};
     std::atomic<bool> pendingResize{false};
     std::atomic<bool> toggleHudRequested{false};
@@ -231,7 +251,42 @@ int main(int argc, char* argv[]) {
     const float targetIntervalMs = 1000.0f / static_cast<float>(screenRefreshRate > 0 ? screenRefreshRate : 60);
     auto lastPacketReceiveTime = std::chrono::steady_clock::now();
 
-    std::thread renderThread([&]() {
+    auto requestDecoderReset = [&]() {
+        recoveryGeneration.fetch_add(1, std::memory_order_release);
+        SetEvent(videoEvent);
+    };
+    rtc::WebSocket ws;
+    auto signalingCallbacks = std::make_shared<SessionGate>();
+    std::thread renderThread;
+    auto stopRuntime = [&](WebRTCClient* activeClient) noexcept {
+        inputHandler.SetInputCallback({});
+        signalingCallbacks->Retire();
+        activeClient->Shutdown();
+        try {
+            ws.resetCallbacks();
+            ws.close();
+        } catch (const std::exception& error) {
+            std::cerr << "[Client ERROR] WebSocket close failed: " << error.what() << std::endl;
+        }
+
+        renderRunning.store(false, std::memory_order_relaxed);
+        SetEvent(videoEvent);
+        if (renderThread.joinable()) {
+            renderThread.join();
+        }
+
+        SDL_Event pendingEvent;
+        while (SDL_PeepEvents(&pendingEvent, 1, SDL_GETEVENT, cursorShapeEventId, cursorPositionEventId) == 1) {
+            if (pendingEvent.type == cursorShapeEventId) {
+                delete static_cast<CursorShapeEventData*>(pendingEvent.user.data1);
+            } else {
+                delete static_cast<CursorPositionMessage*>(pendingEvent.user.data1);
+            }
+        }
+    };
+    const std::unique_ptr<WebRTCClient, decltype(stopRuntime)> runtimeScope(&client, stopRuntime);
+
+    renderThread = std::thread([&]() {
         MMCSSScopedTask mmcss(L"Games");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
@@ -301,6 +356,9 @@ int main(int argc, char* argv[]) {
 
             auto w0 = std::chrono::high_resolution_clock::now();
             renderer.WaitForFrameLatency(50);
+            if (!renderRunning.load(std::memory_order_relaxed)) {
+                break;
+            }
             auto w1 = std::chrono::high_resolution_clock::now();
             metrics.waitLatencyMs = std::chrono::duration<float, std::milli>(w1 - w0).count();
             if (pkt.generation != recoveryGeneration.load(std::memory_order_acquire)) {
@@ -347,10 +405,6 @@ int main(int argc, char* argv[]) {
         client.SendInputData(data, size);
     });
 
-    auto requestDecoderReset = [&]() {
-        recoveryGeneration.fetch_add(1, std::memory_order_release);
-        SetEvent(videoEvent);
-    };
     client.SetOnWaitingForIDRCallback(requestDecoderReset);
 
     client.SetVideoCallback([&](const uint8_t* data, size_t size, uint64_t timestampUs) {
@@ -380,34 +434,20 @@ int main(int argc, char* argv[]) {
         audioPlayer.DecodeAndPlay(data, size);
     });
 
-        client.SetCursorShapeCallback([&, cursorShapeEventId](const CursorShapeMessage& shape, const uint8_t* data) {
+    client.SetCursorShapeCallback([cursorShapeEventId](const CursorShapeMessage& shape, const uint8_t* data) {
         if (!data || shape.width == 0 || shape.height == 0) return;
         if (shape.width > 256 || shape.height > 256) return;
         size_t expectedSize = static_cast<size_t>(shape.width) * shape.height * 4;
         if (shape.dataSize != expectedSize) return;
-        auto* eventData = new CursorShapeEventData();
+        auto eventData = std::make_unique<CursorShapeEventData>();
         eventData->shape = shape;
-        eventData->pixels = new uint8_t[expectedSize];
-        std::memcpy(eventData->pixels, data, expectedSize);
-        SDL_Event event;
-        SDL_zero(event);
-        event.type = cursorShapeEventId;
-        event.user.data1 = eventData;
-        event.user.data2 = nullptr;
-        SDL_PushEvent(&event);
+        eventData->pixels.assign(data, data + expectedSize);
+        PushOwnedEvent(cursorShapeEventId, std::move(eventData));
     });
-    client.SetCursorPositionCallback([&, cursorPositionEventId](const CursorPositionMessage& pos) {
-        auto* posData = new CursorPositionMessage(pos);
-        SDL_Event event;
-        SDL_zero(event);
-        event.type = cursorPositionEventId;
-        event.user.data1 = posData;
-        event.user.data2 = nullptr;
-        SDL_PushEvent(&event);
+    client.SetCursorPositionCallback([cursorPositionEventId](const CursorPositionMessage& pos) {
+        PushOwnedEvent(cursorPositionEventId, std::make_unique<CursorPositionMessage>(pos));
     });
 
-    rtc::WebSocket ws;
-    auto signalingCallbacks = std::make_shared<SessionGate>();
     ws.onOpen(SessionGate::Guard(signalingCallbacks, [&]() {
         std::cout << "[Client WS] Connected, registering as client..." << std::endl;
         json reg = { {"type", "register"}, {"role", "client"} };
@@ -436,20 +476,18 @@ int main(int argc, char* argv[]) {
     while (running) {
         while (SDL_PollEvent(&event)) {
             if (event.type == cursorShapeEventId) {
-                auto* eventData = static_cast<CursorShapeEventData*>(event.user.data1);
+                std::unique_ptr<CursorShapeEventData> eventData(static_cast<CursorShapeEventData*>(event.user.data1));
                 if (eventData) {
-                    inputHandler.UpdateCursorShape(eventData->shape, eventData->pixels);
-                    delete[] eventData->pixels;
-                    delete eventData;
+                    inputHandler.UpdateCursorShape(eventData->shape, eventData->pixels.data());
                 }
             } else if (event.type == cursorPositionEventId) {
-                auto* posData = static_cast<CursorPositionMessage*>(event.user.data1);
+                std::unique_ptr<CursorPositionMessage> posData(static_cast<CursorPositionMessage*>(event.user.data1));
                 if (posData) {
                     inputHandler.UpdateCursorPosition(*posData);
-                    delete posData;
                 }
             } else if (event.type == SDL_QUIT) {
                 running = false;
+                break;
             } else if (event.type == SDL_KEYDOWN) {
                 bool isCtrl = (SDL_GetModState() & KMOD_CTRL) != 0;
                 bool isShift = (SDL_GetModState() & KMOD_SHIFT) != 0;
@@ -497,35 +535,8 @@ int main(int argc, char* argv[]) {
         SDL_Delay(1);
     }
 
-    renderRunning.store(false);
-    SetEvent(videoEvent);
-    if (renderThread.joinable()) {
-        renderThread.join();
-    }
-
-    if (isLogging.load()) {
-        isLogging.store(false);
-        std::lock_guard<std::mutex> lock(logMutex);
-        if (logFile.is_open()) {
-            logFile.close();
-        }
-    }
-
-    signalingCallbacks->Retire();
-    ws.resetCallbacks();
-    client.Shutdown();
-    ws.close();
-
-    if (videoEvent) {
-        CloseHandle(videoEvent);
-    }
-
-    audioPlayer.Shutdown();
-    decoder.Shutdown();
-    renderer.Shutdown();
-
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << "[Client FATAL] " << error.what() << std::endl;
+    return -1;
 }

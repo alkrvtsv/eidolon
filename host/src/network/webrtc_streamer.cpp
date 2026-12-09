@@ -48,7 +48,7 @@ void WebRTCStreamer::CreatePeerConnection() {
 
     pc_->onStateChange(sessionExecutor_.Bind(session, [this](rtc::PeerConnection::State state) {
         std::cout << "[WebRTC Host] State: " << state << std::endl;
-        peerConnected_ = (state == rtc::PeerConnection::State::Connected);
+        SetPeerConnected(state == rtc::PeerConnection::State::Connected);
         if (peerConnected_ && controlCallback_) {
             controlCallback_(ControlCommandType::RequestIDR);
         }
@@ -60,6 +60,14 @@ void WebRTCStreamer::CreatePeerConnection() {
     videoTrack_ = pc_->addTrack(media);
 
     SetupDataChannels(session);
+}
+
+void WebRTCStreamer::SetPeerConnected(bool connected) {
+    std::lock_guard lock(inputMutex_);
+    const bool wasConnected = peerConnected_.exchange(connected);
+    if (wasConnected && !connected && inputResetCallback_) {
+        inputResetCallback_();
+    }
 }
 
 void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
@@ -105,7 +113,8 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
     inputChannel_ = pc_->createDataChannel("input", inputInit);
 
     inputChannel_->onMessage(SessionGate::Guard(session, [this](std::variant<rtc::binary, std::string> data) {
-        if (std::holds_alternative<rtc::binary>(data) && inputCallback_) {
+        std::lock_guard lock(inputMutex_);
+        if (peerConnected_ && std::holds_alternative<rtc::binary>(data) && inputCallback_) {
             const auto& bin = std::get<rtc::binary>(data);
             inputCallback_(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
         }
@@ -160,10 +169,10 @@ void WebRTCStreamer::Shutdown() noexcept {
 }
 
 void WebRTCStreamer::CloseSession() noexcept {
+    SetPeerConnected(false);
     if (auto session = session_.exchange(nullptr)) {
         session->Retire();
     }
-    peerConnected_ = false;
     hasRemoteDescription_ = false;
     pendingCandidates_.clear();
     retransmitBuffer_.clear();
