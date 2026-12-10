@@ -13,7 +13,6 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
-#include <utility>
 #include <windows.h>
 #include <mmsystem.h>
 
@@ -232,18 +231,56 @@ int main() {
         std::atomic<uint64_t> capturedFramesCount{0};
         std::atomic<uint64_t> lastSendTimestampMs{0};
         std::atomic<uint64_t> sendFailsCount{0};
+        bool frameSubmitted = false;
 
         encoder.SetEncodedFrameCallback([&](const uint8_t* data, size_t size) {
-            sentFrames.fetch_add(1, std::memory_order_relaxed);
-            auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
+            if (!streamer.IsPeerConnected()) {
+                forceIDR = true;
+                return;
+            }
             if (!streamer.SendVideoFrame(data, size, currentCaptureTimestampUs.load(std::memory_order_relaxed))) {
                 sendFailsCount.fetch_add(1, std::memory_order_relaxed);
                 forceIDR = true;
-            } else {
-                lastSendTimestampMs.store(nowMs, std::memory_order_relaxed);
+                return;
             }
+            frameSubmitted = true;
+            sentFrames.fetch_add(1, std::memory_order_relaxed);
+            const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            lastSendTimestampMs.store(nowMs, std::memory_order_relaxed);
         });
+
+        auto encodeVideoFrame = [&](std::chrono::steady_clock::time_point now, bool repeatFrame) {
+            const auto timestampUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                now.time_since_epoch()).count());
+            currentCaptureTimestampUs.store(timestampUs, std::memory_order_relaxed);
+            frameSubmitted = false;
+            const bool requestIdr = forceIDR && streamer.IsPeerConnected();
+            const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
+            if (result.status == EncodeStatus::Fatal) {
+                std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
+                return false;
+            }
+            if (result.status == EncodeStatus::Retry) {
+                forceIDR = true;
+            } else if (result.isIdr && frameSubmitted) {
+                forceIDR = false;
+            }
+            return true;
+        };
+
+        auto restartVideoPipeline = [&] {
+            if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
+                std::cerr << "[Host ERROR] NVENC reinitialization failed\n";
+                return false;
+            }
+            if (!converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight())) {
+                std::cerr << "[Host ERROR] Converter reinitialization failed\n";
+                return false;
+            }
+            forceIDR = true;
+            return true;
+        };
 
         audioCapturer.SetEncodedAudioCallback([&](const uint8_t* data, size_t size) {
             streamer.SendAudioFrame(data, size);
@@ -264,12 +301,17 @@ int main() {
             CaptureStatus status = capturer.AcquireFrame(&capturedTexture, 50);
             if (status == CaptureStatus::Success && capturedTexture) {
                 ID3D11Texture2D* nextSlotTex = encoder.GetNextInputTexture();
-                if (nextSlotTex && converter.ConvertTo(capturedTexture, nextSlotTex)) {
-                    encoder.EncodeCurrentSlot(true);
-                    hasInitialFrame = true;
-                }
+                const bool converted = nextSlotTex && converter.ConvertTo(capturedTexture, nextSlotTex);
                 capturedTexture->Release();
                 capturer.ReleaseFrame();
+                if (converted) {
+                    const auto result = encoder.EncodeCurrentSlot(true);
+                    if (result.status == EncodeStatus::Fatal) {
+                        std::cerr << "[Host ERROR] NVENC failed while encoding the first frame\n";
+                        return -1;
+                    }
+                    hasInitialFrame = result.status == EncodeStatus::FrameReady;
+                }
             } else {
                 INPUT in = {};
                 in.type = INPUT_MOUSE;
@@ -309,7 +351,7 @@ int main() {
                         if (std::chrono::duration_cast<std::chrono::milliseconds>(nowReport - lastAnomalyReportTime).count() >= 1000) {
                             std::cerr << "[Host ANOMALY] Video stream stalled for " << stallDurationMs
                                     << " ms | Captured: " << capturedFramesCount.load(std::memory_order_relaxed)
-                                    << " | Encoded/Sent: " << sentFrames.load(std::memory_order_relaxed)
+                                    << " | Submitted: " << sentFrames.load(std::memory_order_relaxed)
                                     << " | SendFails: " << sendFailsCount.load(std::memory_order_relaxed) << std::endl;
                             lastAnomalyReportTime = nowReport;
                         }
@@ -324,11 +366,9 @@ int main() {
                           << (rates.bitrateBps / 1'000'000) << " Mbps (Duration: "
                           << encConfig.intraRefreshDuration << " frames)" << std::endl;
 
-                encoder.Shutdown();
-                encoder.Initialize(capturer.GetDevice(), encConfig);
-                converter.Shutdown();
-                converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight());
-                forceIDR = true;
+                if (!restartVideoPipeline()) {
+                    return -1;
+                }
             } else if (rates.bitrateBps != encConfig.bitRate) {
                 updateEncoderRates(rates);
                 encoder.SetBitrate(rates.bitrateBps);
@@ -356,16 +396,12 @@ int main() {
                 }
 
                 std::cout << "[Host] Desktop restored: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
-                converter.Shutdown();
-                converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight());
-
                 encConfig.width = capturer.GetWidth();
                 encConfig.height = capturer.GetHeight();
                 updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
-                encoder.Shutdown();
-                encoder.Initialize(capturer.GetDevice(), encConfig);
-
-                forceIDR = true;
+                if (!restartVideoPipeline()) {
+                    return -1;
+                }
                 continue;
             }
 
@@ -380,9 +416,6 @@ int main() {
                     continue;
                 }
 
-                auto nowUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
-                currentCaptureTimestampUs.store(nowUs, std::memory_order_relaxed);
-
                 ID3D11Texture2D* nextSlotTex = encoder.GetNextInputTexture();
                 bool converted = false;
                 if (nextSlotTex) {
@@ -393,18 +426,17 @@ int main() {
                 capturer.ReleaseFrame();
 
                 if (converted) {
-                    bool needIDR = std::exchange(forceIDR, false);
-                    encoder.EncodeCurrentSlot(needIDR);
+                    if (!encodeVideoFrame(now, false)) {
+                        return -1;
+                    }
                     lastEncodeTime = now;
                 }
             } else if (status == CaptureStatus::Timeout) {
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
                 if (elapsedSinceLast >= kKeepAliveInterval) {
-                    auto nowUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count());
-                    currentCaptureTimestampUs.store(nowUs, std::memory_order_relaxed);
-
-                    bool needIDR = std::exchange(forceIDR, false);
-                    encoder.EncodeLastValidSlot(needIDR);
+                    if (!encodeVideoFrame(now, true)) {
+                        return -1;
+                    }
                     lastEncodeTime = now;
                 }
             }
@@ -412,8 +444,10 @@ int main() {
 
     } catch (const std::exception& e) {
         std::cerr << "[Host FATAL] Exception: " << e.what() << std::endl;
+        return -1;
     } catch (...) {
         std::cerr << "[Host FATAL] Unknown unhandled exception caught!" << std::endl;
+        return -1;
     }
 
     return 0;

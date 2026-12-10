@@ -3,6 +3,18 @@
 #include <cstring>
 #include <utility>
 
+namespace {
+
+bool CheckNvencStatus(const char* operation, NVENCSTATUS status) {
+    if (status == NV_ENC_SUCCESS) {
+        return true;
+    }
+    std::cerr << "[NVENC ERROR] " << operation << " failed: " << status << '\n';
+    return false;
+}
+
+}
+
 NVENCEncoder::NVENCEncoder() = default;
 
 NVENCEncoder::~NVENCEncoder() noexcept {
@@ -57,6 +69,9 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     }
 
     Shutdown();
+    if (encoder_) {
+        return false;
+    }
     device_ = device;
     device_->GetImmediateContext(&context_);
 
@@ -71,6 +86,7 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
 
     nvencModule_ = LoadLibraryW(L"nvEncodeAPI64.dll");
     if (!nvencModule_) {
+        std::cerr << "[NVENC ERROR] LoadLibraryW failed: " << GetLastError() << '\n';
         Shutdown();
         return false;
     }
@@ -81,13 +97,14 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     );
 
     if (!NvEncodeAPICreateInstance) {
+        std::cerr << "[NVENC ERROR] GetProcAddress failed: " << GetLastError() << '\n';
         Shutdown();
         return false;
     }
 
     nvApi_ = std::make_unique<NV_ENCODE_API_FUNCTION_LIST>();
     nvApi_->version = NV_ENCODE_API_FUNCTION_LIST_VER;
-    if (NvEncodeAPICreateInstance(nvApi_.get()) != NV_ENC_SUCCESS) {
+    if (!CheckNvencStatus("NvEncodeAPICreateInstance", NvEncodeAPICreateInstance(nvApi_.get()))) {
         Shutdown();
         return false;
     }
@@ -98,7 +115,7 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     openSessionParams.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
     openSessionParams.apiVersion = NVENCAPI_VERSION;
 
-    if (nvApi_->nvEncOpenEncodeSessionEx(&openSessionParams, &encoder_) != NV_ENC_SUCCESS) {
+    if (!CheckNvencStatus("nvEncOpenEncodeSessionEx", nvApi_->nvEncOpenEncodeSessionEx(&openSessionParams, &encoder_))) {
         Shutdown();
         return false;
     }
@@ -110,7 +127,9 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     GUID codecGuid = NV_ENC_CODEC_HEVC_GUID;
     GUID presetGuid = NV_ENC_PRESET_P3_GUID;
 
-    if (nvApi_->nvEncGetEncodePresetConfigEx(encoder_, codecGuid, presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &presetConfig) != NV_ENC_SUCCESS) {
+    if (!CheckNvencStatus("nvEncGetEncodePresetConfigEx",
+                          nvApi_->nvEncGetEncodePresetConfigEx(encoder_, codecGuid, presetGuid,
+                                                              NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &presetConfig))) {
         Shutdown();
         return false;
     }
@@ -123,6 +142,9 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     encodeConfig_.rcParams.maxBitRate = config_.maxBitRate;
     encodeConfig_.rcParams.vbvBufferSize = config_.vbvBufferSize;
     encodeConfig_.rcParams.vbvInitialDelay = config_.vbvBufferSize;
+    encodeConfig_.rcParams.enableLookahead = 0;
+    encodeConfig_.rcParams.enableExtLookahead = 0;
+    encodeConfig_.rcParams.lookaheadDepth = 0;
     encodeConfig_.rcParams.zeroReorderDelay = 1;
 
     if (config_.enableIntraRefresh) {
@@ -156,10 +178,11 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     initParams_.encodeConfig = &encodeConfig_;
     initParams_.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
-    if (nvApi_->nvEncInitializeEncoder(encoder_, &initParams_) != NV_ENC_SUCCESS) {
+    if (!CheckNvencStatus("nvEncInitializeEncoder", nvApi_->nvEncInitializeEncoder(encoder_, &initParams_))) {
         Shutdown();
         return false;
     }
+    initialized_ = true;
 
     currentBitrate_ = config_.bitRate;
     pendingBitrate_ = 0;
@@ -180,6 +203,7 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     for (int i = 0; i < kSlotCount; ++i) {
         HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &slots_[i].inputTexture);
         if (FAILED(hr)) {
+            std::cerr << "[NVENC ERROR] CreateTexture2D failed: " << hr << '\n';
             Shutdown();
             return false;
         }
@@ -193,7 +217,7 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
         registerResource.pitch = config_.width;
         registerResource.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
 
-        if (nvApi_->nvEncRegisterResource(encoder_, &registerResource) != NV_ENC_SUCCESS) {
+        if (!CheckNvencStatus("nvEncRegisterResource", nvApi_->nvEncRegisterResource(encoder_, &registerResource))) {
             Shutdown();
             return false;
         }
@@ -201,7 +225,7 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
 
         NV_ENC_CREATE_BITSTREAM_BUFFER createBitstream = {};
         createBitstream.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        if (nvApi_->nvEncCreateBitstreamBuffer(encoder_, &createBitstream) != NV_ENC_SUCCESS) {
+        if (!CheckNvencStatus("nvEncCreateBitstreamBuffer", nvApi_->nvEncCreateBitstreamBuffer(encoder_, &createBitstream))) {
             Shutdown();
             return false;
         }
@@ -213,24 +237,44 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
 
 void NVENCEncoder::Shutdown() noexcept {
     if (nvApi_ && encoder_) {
-        for (auto& slot : slots_) {
-            if (slot.mappedResource) {
-                nvApi_->nvEncUnmapInputResource(encoder_, slot.mappedResource);
-                slot.mappedResource = nullptr;
+        if (initialized_) {
+            NV_ENC_PIC_PARAMS endOfStream = {};
+            endOfStream.version = NV_ENC_PIC_PARAMS_VER;
+            endOfStream.encodePicFlags = NV_ENC_PIC_FLAG_EOS;
+            if (CheckNvencStatus("nvEncEncodePicture(EOS)", nvApi_->nvEncEncodePicture(encoder_, &endOfStream))) {
+                initialized_ = false;
             }
-            if (slot.registeredResource) {
-                nvApi_->nvEncUnregisterResource(encoder_, slot.registeredResource);
+        }
+
+        for (auto& slot : slots_) {
+            if (slot.outputPending && !initialized_) {
+                NV_ENC_LOCK_BITSTREAM discarded = {};
+                LockOutput(slot, discarded);
+            }
+            if (!ReleaseSlot(slot)) {
+                continue;
+            }
+            if (slot.registeredResource &&
+                CheckNvencStatus("nvEncUnregisterResource", nvApi_->nvEncUnregisterResource(encoder_, slot.registeredResource))) {
                 slot.registeredResource = nullptr;
             }
-            if (slot.bitstreamBuffer) {
-                nvApi_->nvEncDestroyBitstreamBuffer(encoder_, slot.bitstreamBuffer);
+            if (slot.bitstreamBuffer &&
+                CheckNvencStatus("nvEncDestroyBitstreamBuffer", nvApi_->nvEncDestroyBitstreamBuffer(encoder_, slot.bitstreamBuffer))) {
                 slot.bitstreamBuffer = nullptr;
             }
-            slot.inputTexture.Reset();
         }
-        nvApi_->nvEncDestroyEncoder(encoder_);
+        if (!CheckNvencStatus("nvEncDestroyEncoder", nvApi_->nvEncDestroyEncoder(encoder_))) {
+            failed_ = true;
+            return;
+        }
         encoder_ = nullptr;
     }
+    for (auto& slot : slots_) {
+        slot = {};
+    }
+    nvApi_.reset();
+    initialized_ = false;
+    failed_ = false;
 
     if (nvencModule_) {
         FreeLibrary(nvencModule_);
@@ -253,7 +297,7 @@ void NVENCEncoder::Shutdown() noexcept {
 }
 
 ID3D11Texture2D* NVENCEncoder::GetNextInputTexture() {
-    return slots_[currentSlot_].inputTexture.Get();
+    return failed_ ? nullptr : slots_[currentSlot_].inputTexture.Get();
 }
 
 void NVENCEncoder::SetBitrate(uint32_t bitrateBps) {
@@ -287,31 +331,63 @@ void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
     uint32_t fps = config_.frameRateNum ? (config_.frameRateNum / (config_.frameRateDen ? config_.frameRateDen : 1)) : 60;
     if (fps == 0) fps = 60;
 
-    encodeConfig_.rcParams.averageBitRate = bitrateBps;
-    encodeConfig_.rcParams.maxBitRate = bitrateBps;
-    encodeConfig_.rcParams.vbvBufferSize = (bitrateBps / fps) * 2;
-    encodeConfig_.rcParams.vbvInitialDelay = encodeConfig_.rcParams.vbvBufferSize;
+    auto updatedConfig = encodeConfig_;
+    updatedConfig.rcParams.averageBitRate = bitrateBps;
+    updatedConfig.rcParams.maxBitRate = bitrateBps;
+    updatedConfig.rcParams.vbvBufferSize = (bitrateBps / fps) * 2;
+    updatedConfig.rcParams.vbvInitialDelay = updatedConfig.rcParams.vbvBufferSize;
 
-    reconfigParams.reInitEncodeParams.encodeConfig = &encodeConfig_;
+    reconfigParams.reInitEncodeParams.encodeConfig = &updatedConfig;
 
     NVENCSTATUS status = nvApi_->nvEncReconfigureEncoder(encoder_, &reconfigParams);
-    if (status == NV_ENC_SUCCESS) {
+    if (CheckNvencStatus("nvEncReconfigureEncoder", status)) {
+        encodeConfig_ = updatedConfig;
         currentBitrate_ = bitrateBps;
         std::cout << "[NVENC] Dynamically reconfigured Bitrate to: " << (bitrateBps / 1000) << " kbps" << std::endl;
-    } else {
-        std::cerr << "[NVENC ERROR] nvEncReconfigureEncoder failed: " << status << std::endl;
     }
 }
 
-bool NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
-    if (!nvApi_ || !encoder_ || slotIndex < 0 || slotIndex >= kSlotCount) {
+bool NVENCEncoder::LockOutput(ResourceSlot& slot, NV_ENC_LOCK_BITSTREAM& output) noexcept {
+    output.version = NV_ENC_LOCK_BITSTREAM_VER;
+    output.outputBitstream = slot.bitstreamBuffer;
+    if (!CheckNvencStatus("nvEncLockBitstream", nvApi_->nvEncLockBitstream(encoder_, &output))) {
         return false;
+    }
+    slot.outputPending = false;
+    slot.outputLocked = true;
+    return true;
+}
+
+bool NVENCEncoder::ReleaseSlot(ResourceSlot& slot) noexcept {
+    if (slot.outputPending) {
+        return false;
+    }
+    if (slot.outputLocked) {
+        if (!CheckNvencStatus("nvEncUnlockBitstream", nvApi_->nvEncUnlockBitstream(encoder_, slot.bitstreamBuffer))) {
+            return false;
+        }
+        slot.outputLocked = false;
+    }
+    if (slot.mappedResource) {
+        if (!CheckNvencStatus("nvEncUnmapInputResource", nvApi_->nvEncUnmapInputResource(encoder_, slot.mappedResource))) {
+            return false;
+        }
+        slot.mappedResource = nullptr;
+    }
+    return true;
+}
+
+EncodeResult NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
+    if (!initialized_ || failed_ || slotIndex < 0 || slotIndex >= kSlotCount) {
+        return {EncodeStatus::Fatal};
     }
 
     DrainPendingCommands();
 
     if (!WaitForGpuCompletion()) {
-        return false;
+        std::cerr << "[NVENC ERROR] GPU input synchronization failed\n";
+        failed_ = true;
+        return {EncodeStatus::Fatal};
     }
 
     auto& slot = slots_[slotIndex];
@@ -320,8 +396,18 @@ bool NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
     mapInput.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     mapInput.registeredResource = slot.registeredResource;
 
-    if (nvApi_->nvEncMapInputResource(encoder_, &mapInput) != NV_ENC_SUCCESS) {
-        return false;
+    const auto mapStatus = nvApi_->nvEncMapInputResource(encoder_, &mapInput);
+    if (mapStatus == NV_ENC_ERR_ENCODER_BUSY) {
+        return {EncodeStatus::Retry};
+    }
+    if (!CheckNvencStatus("nvEncMapInputResource", mapStatus)) {
+        failed_ = true;
+        return {EncodeStatus::Fatal};
+    }
+    if (!mapInput.mappedResource) {
+        std::cerr << "[NVENC ERROR] nvEncMapInputResource returned no input handle\n";
+        failed_ = true;
+        return {EncodeStatus::Fatal};
     }
     slot.mappedResource = mapInput.mappedResource;
 
@@ -332,61 +418,82 @@ bool NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
     picParams.inputWidth = config_.width;
     picParams.inputHeight = config_.height;
     picParams.outputBitstream = slot.bitstreamBuffer;
-    picParams.inputTimeStamp = frameIndex_++;
+    picParams.inputTimeStamp = frameIndex_;
     picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
 
     if (forceIDR) {
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     }
 
-    NVENCSTATUS status = nvApi_->nvEncEncodePicture(encoder_, &picParams);
+    const auto status = nvApi_->nvEncEncodePicture(encoder_, &picParams);
+    if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
+        ++frameIndex_;
+        slot.outputPending = true;
+    }
     if (status != NV_ENC_SUCCESS) {
-        nvApi_->nvEncUnmapInputResource(encoder_, slot.mappedResource);
-        slot.mappedResource = nullptr;
-        return false;
+        const bool released = ReleaseSlot(slot);
+        if (status == NV_ENC_ERR_ENCODER_BUSY && released) {
+            return {EncodeStatus::Retry};
+        }
+        CheckNvencStatus("nvEncEncodePicture", status);
+        failed_ = true;
+        return {EncodeStatus::Fatal};
     }
 
     NV_ENC_LOCK_BITSTREAM lockBitstream = {};
-    lockBitstream.version = NV_ENC_LOCK_BITSTREAM_VER;
-    lockBitstream.outputBitstream = slot.bitstreamBuffer;
-    lockBitstream.doNotWait = 0;
-
-    if (nvApi_->nvEncLockBitstream(encoder_, &lockBitstream) == NV_ENC_SUCCESS) {
-        if (encodedCallback_ && lockBitstream.bitstreamSizeInBytes > 0) {
-            encodedCallback_(reinterpret_cast<const uint8_t*>(lockBitstream.bitstreamBufferPtr), lockBitstream.bitstreamSizeInBytes);
-        }
-        nvApi_->nvEncUnlockBitstream(encoder_, slot.bitstreamBuffer);
+    if (!LockOutput(slot, lockBitstream)) {
+        failed_ = true;
+        return {EncodeStatus::Fatal};
     }
 
-    nvApi_->nvEncUnmapInputResource(encoder_, slot.mappedResource);
-    slot.mappedResource = nullptr;
+    const bool hasOutput = lockBitstream.bitstreamBufferPtr && lockBitstream.bitstreamSizeInBytes > 0;
+    const bool isIdr = lockBitstream.pictureType == NV_ENC_PIC_TYPE_IDR;
+    try {
+        if (hasOutput && encodedCallback_) {
+            encodedCallback_(reinterpret_cast<const uint8_t*>(lockBitstream.bitstreamBufferPtr), lockBitstream.bitstreamSizeInBytes);
+        }
+    } catch (...) {
+        failed_ = !ReleaseSlot(slot);
+        throw;
+    }
 
-    return true;
+    if (!ReleaseSlot(slot)) {
+        failed_ = true;
+        return {EncodeStatus::Fatal};
+    }
+    if (!hasOutput) {
+        std::cerr << "[NVENC ERROR] nvEncLockBitstream returned no data\n";
+        return {EncodeStatus::Retry};
+    }
+    return {EncodeStatus::FrameReady, isIdr};
 }
 
-bool NVENCEncoder::EncodeCurrentSlot(bool forceIDR) {
-    bool success = EncodeSlot(currentSlot_, forceIDR);
-    if (success) {
+EncodeResult NVENCEncoder::EncodeCurrentSlot(bool forceIDR) {
+    const auto result = EncodeSlot(currentSlot_, forceIDR);
+    if (result.status == EncodeStatus::FrameReady) {
         lastValidSlot_ = currentSlot_;
         currentSlot_ = (currentSlot_ + 1) % kSlotCount;
     }
-    return success;
+    return result;
 }
 
-bool NVENCEncoder::EncodeLastValidSlot(bool forceIDR) {
+EncodeResult NVENCEncoder::EncodeLastValidSlot(bool forceIDR) {
+    if (failed_) {
+        return {EncodeStatus::Fatal};
+    }
     if (lastValidSlot_ < 0) {
-        return false;
+        return {EncodeStatus::Retry};
     }
     return EncodeSlot(lastValidSlot_, forceIDR);
 }
 
-bool NVENCEncoder::EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) {
-    if (!nvApi_ || !encoder_ || !texture || !context_) {
-        return false;
+EncodeResult NVENCEncoder::EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) {
+    auto* target = GetNextInputTexture();
+    if (!initialized_ || !texture || !target || !context_) {
+        return {EncodeStatus::Fatal};
     }
 
-    auto& slot = slots_[currentSlot_];
-    context_->CopyResource(slot.inputTexture.Get(), texture);
+    context_->CopyResource(target, texture);
 
     return EncodeCurrentSlot(forceIDR);
 }

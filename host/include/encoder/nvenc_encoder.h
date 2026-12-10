@@ -19,10 +19,10 @@ public:
     bool Initialize(ID3D11Device* device, const EncoderConfig& config) override;
     void Shutdown() noexcept override;
 
-    bool EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) override;
+    EncodeResult EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) override;
     ID3D11Texture2D* GetNextInputTexture() override;
-    bool EncodeCurrentSlot(bool forceIDR) override;
-    bool EncodeLastValidSlot(bool forceIDR) override;
+    EncodeResult EncodeCurrentSlot(bool forceIDR) override;
+    EncodeResult EncodeLastValidSlot(bool forceIDR) override;
 
     void SetBitrate(uint32_t bitrateBps) override;
 
@@ -41,9 +41,13 @@ private:
         NV_ENC_REGISTERED_PTR registeredResource{nullptr};
         NV_ENC_INPUT_PTR mappedResource{nullptr};
         NV_ENC_OUTPUT_PTR bitstreamBuffer{nullptr};
+        bool outputPending{false};
+        bool outputLocked{false};
     };
 
-    bool EncodeSlot(int slotIndex, bool forceIDR);
+    EncodeResult EncodeSlot(int slotIndex, bool forceIDR);
+    bool LockOutput(ResourceSlot& slot, NV_ENC_LOCK_BITSTREAM& output) noexcept;
+    bool ReleaseSlot(ResourceSlot& slot) noexcept;
     void DrainPendingCommands();
     void ApplyBitrateChange(uint32_t bitrateBps);
     bool InitializeGpuSync();
@@ -52,6 +56,8 @@ private:
     HMODULE nvencModule_{nullptr};
     std::unique_ptr<NV_ENCODE_API_FUNCTION_LIST> nvApi_;
     void* encoder_{nullptr};
+    bool initialized_{false};
+    bool failed_{false};
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;

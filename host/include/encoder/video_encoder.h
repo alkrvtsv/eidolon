@@ -18,6 +18,17 @@ struct EncoderConfig {
     uint32_t intraRefreshDuration{10};
 };
 
+enum class EncodeStatus {
+    FrameReady,
+    Retry,
+    Fatal
+};
+
+struct EncodeResult {
+    EncodeStatus status;
+    bool isIdr{false};
+};
+
 class IVideoEncoder {
 public:
     virtual ~IVideoEncoder() noexcept = default;
@@ -25,10 +36,10 @@ public:
     virtual bool Initialize(ID3D11Device* device, const EncoderConfig& config) = 0;
     virtual void Shutdown() noexcept = 0;
 
-    virtual bool EncodeFrame(ID3D11Texture2D* pTexture, bool forceIDR) = 0;
+    virtual EncodeResult EncodeFrame(ID3D11Texture2D* pTexture, bool forceIDR) = 0;
     virtual ID3D11Texture2D* GetNextInputTexture() = 0;
-    virtual bool EncodeCurrentSlot(bool forceIDR) = 0;
-    virtual bool EncodeLastValidSlot(bool forceIDR) = 0;
+    virtual EncodeResult EncodeCurrentSlot(bool forceIDR) = 0;
+    virtual EncodeResult EncodeLastValidSlot(bool forceIDR) = 0;
     virtual void SetEncodedFrameCallback(std::function<void(const uint8_t* data, size_t size)> callback) = 0;
 
     virtual void SetBitrate(uint32_t bitrateBps) = 0;
