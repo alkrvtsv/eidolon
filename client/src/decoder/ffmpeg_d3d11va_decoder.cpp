@@ -3,6 +3,16 @@
 #include <limits>
 #include <iostream>
 
+namespace {
+
+void LogAvError(const char* operation, int error) {
+    char details[AV_ERROR_MAX_STRING_SIZE]{};
+    av_strerror(error, details, sizeof(details));
+    std::cerr << "[Client FFmpeg] " << operation << " failed: " << details << " (" << error << ")\n";
+}
+
+}
+
 FFmpegD3D11VADecoder::FFmpegD3D11VADecoder() = default;
 
 FFmpegD3D11VADecoder::~FFmpegD3D11VADecoder() noexcept {
@@ -33,7 +43,8 @@ bool FFmpegD3D11VADecoder::InitializeHardwareContext() {
     d3d11ctx->lock = nullptr;
     d3d11ctx->unlock = nullptr;
 
-    if (av_hwdevice_ctx_init(hwDeviceCtx_) < 0) {
+    if (const int status = av_hwdevice_ctx_init(hwDeviceCtx_); status < 0) {
+        LogAvError("av_hwdevice_ctx_init", status);
         av_buffer_unref(&hwDeviceCtx_);
         return false;
     }
@@ -77,12 +88,18 @@ bool FFmpegD3D11VADecoder::Initialize(ID3D11Device* device, ID3D11DeviceContext*
     }
 
     codecContext_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
+    if (!codecContext_->hw_device_ctx) {
+        LogAvError("av_buffer_ref", AVERROR(ENOMEM));
+        Shutdown();
+        return false;
+    }
     codecContext_->get_format = GetHwFormat;
     codecContext_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codecContext_->flags2 |= AV_CODEC_FLAG2_FAST;
     codecContext_->thread_count = 1;
 
-    if (avcodec_open2(codecContext_, codec_, nullptr) < 0) {
+    if (const int status = avcodec_open2(codecContext_, codec_, nullptr); status < 0) {
+        LogAvError("avcodec_open2", status);
         Shutdown();
         return false;
     }
@@ -98,14 +115,19 @@ bool FFmpegD3D11VADecoder::Initialize(ID3D11Device* device, ID3D11DeviceContext*
     return true;
 }
 
-void FFmpegD3D11VADecoder::Flush() noexcept {
-    if (codecContext_) {
-        avcodec_flush_buffers(codecContext_);
+bool FFmpegD3D11VADecoder::Flush() noexcept {
+    if (!codecContext_ || !codec_ || !parserContext_) {
+        return false;
     }
-    if (parserContext_) {
-        av_parser_close(parserContext_);
-        parserContext_ = av_parser_init(codec_->id);
+    auto* parser = av_parser_init(codec_->id);
+    if (!parser) {
+        std::cerr << "[Client FFmpeg] Failed to recreate HEVC parser\n";
+        return false;
     }
+    avcodec_flush_buffers(codecContext_);
+    av_parser_close(parserContext_);
+    parserContext_ = parser;
+    return true;
 }
 
 void FFmpegD3D11VADecoder::Shutdown() noexcept {
@@ -139,16 +161,55 @@ void FFmpegD3D11VADecoder::Shutdown() noexcept {
     device_.Reset();
 }
 
-bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool render) {
-    if (!codecContext_ || !parserContext_ || !packet_ || !frame_ || paddedFrame.size() <= AV_INPUT_BUFFER_PADDING_SIZE) {
-        return false;
+DecodeStatus FFmpegD3D11VADecoder::ReportDecodeError(const char* operation, int error) {
+    if (error == AVERROR_INVALIDDATA) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastRejectedFrameLog_ >= std::chrono::seconds(1)) {
+            LogAvError(operation, error);
+            lastRejectedFrameLog_ = now;
+        }
+        return DecodeStatus::Rejected;
+    }
+    LogAvError(operation, error);
+    return DecodeStatus::Failed;
+}
+
+int FFmpegD3D11VADecoder::ReceiveFrames(bool render) {
+    for (;;) {
+        const int status = avcodec_receive_frame(codecContext_, frame_);
+        if (status < 0) return status;
+
+        if (frame_->format != AV_PIX_FMT_D3D11 || !frame_->data[0] || frame_->width <= 0 || frame_->height <= 0) {
+            av_frame_unref(frame_);
+            return AVERROR(EINVAL);
+        }
+
+        if (render && frameCallback_) {
+            DecodedFrame decodedFrame;
+            decodedFrame.texture = reinterpret_cast<ID3D11Texture2D*>(frame_->data[0]);
+            decodedFrame.subresourceIndex = static_cast<uint32_t>(reinterpret_cast<intptr_t>(frame_->data[1]));
+            decodedFrame.width = static_cast<uint32_t>(frame_->width);
+            decodedFrame.height = static_cast<uint32_t>(frame_->height);
+            frameCallback_(decodedFrame);
+        }
+
+        av_frame_unref(frame_);
+    }
+}
+
+DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool render) {
+    if (!codecContext_ || !parserContext_ || !packet_ || !frame_) {
+        return ReportDecodeError("Decode initialization", AVERROR(EINVAL));
+    }
+    if (paddedFrame.size() <= AV_INPUT_BUFFER_PADDING_SIZE) {
+        return ReportDecodeError("Decode input", AVERROR_INVALIDDATA);
     }
 
     const auto size = paddedFrame.size() - AV_INPUT_BUFFER_PADDING_SIZE;
     const auto padding = paddedFrame.last(AV_INPUT_BUFFER_PADDING_SIZE);
     if (size > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
         std::any_of(padding.begin(), padding.end(), [](uint8_t value) { return value != 0; })) {
-        return false;
+        return ReportDecodeError("Decode input", AVERROR_INVALIDDATA);
     }
 
     const uint8_t* parseData = paddedFrame.data();
@@ -167,8 +228,11 @@ bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool ren
             0
         );
 
-        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0)) {
-            return false;
+        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0) ||
+            packet_->size < 0 || (packet_->size > 0 && !packet_->data)) {
+            av_packet_unref(packet_);
+            const int error = parsedBytes == AVERROR(ENOMEM) ? parsedBytes : AVERROR_INVALIDDATA;
+            return ReportDecodeError("av_parser_parse2", error);
         }
 
         parseData += parsedBytes;
@@ -179,40 +243,24 @@ bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool ren
         }
 
         int sendResult = avcodec_send_packet(codecContext_, packet_);
-        if (sendResult < 0) {
-            av_packet_unref(packet_);
-            return false;
-        }
-
-        while (sendResult >= 0) {
-            int receiveResult = avcodec_receive_frame(codecContext_, frame_);
-            if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF) {
-                break;
-            }
-
-            if (receiveResult < 0) {
+        if (sendResult == AVERROR(EAGAIN)) {
+            const int receiveResult = ReceiveFrames(render);
+            if (receiveResult != AVERROR(EAGAIN)) {
                 av_packet_unref(packet_);
-                return false;
+                return ReportDecodeError("avcodec_receive_frame", receiveResult);
             }
-
-            if (render && frame_->format == AV_PIX_FMT_D3D11 && frameCallback_) {
-                auto* texture = reinterpret_cast<ID3D11Texture2D*>(frame_->data[0]);
-                auto subresourceIndex = static_cast<uint32_t>(reinterpret_cast<intptr_t>(frame_->data[1]));
-
-                DecodedFrame decodedFrame;
-                decodedFrame.texture = texture;
-                decodedFrame.subresourceIndex = subresourceIndex;
-                decodedFrame.width = static_cast<uint32_t>(frame_->width);
-                decodedFrame.height = static_cast<uint32_t>(frame_->height);
-
-                frameCallback_(decodedFrame);
-            }
-
-            av_frame_unref(frame_);
+            sendResult = avcodec_send_packet(codecContext_, packet_);
+        }
+        av_packet_unref(packet_);
+        if (sendResult < 0) {
+            return ReportDecodeError("avcodec_send_packet", sendResult);
         }
 
-        av_packet_unref(packet_);
+        const int receiveResult = ReceiveFrames(render);
+        if (receiveResult != AVERROR(EAGAIN)) {
+            return ReportDecodeError("avcodec_receive_frame", receiveResult);
+        }
     }
 
-    return true;
+    return DecodeStatus::Accepted;
 }

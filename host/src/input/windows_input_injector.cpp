@@ -1,5 +1,24 @@
 #include "input/windows_input_injector.h"
+#include <chrono>
+#include <iostream>
 #include <limits>
+
+namespace {
+
+bool SubmitInput(INPUT& input) {
+    SetLastError(ERROR_SUCCESS);
+    if (SendInput(1, &input, sizeof(input)) == 1) return true;
+    const DWORD error = GetLastError();
+    static thread_local auto nextReport = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= nextReport) {
+        std::cerr << "[Host Input] SendInput rejected the event. Win32 error: " << error << '\n';
+        nextReport = now + std::chrono::seconds(1);
+    }
+    return false;
+}
+
+}
 
 WindowsInputInjector::WindowsInputInjector() = default;
 
@@ -17,7 +36,7 @@ void WindowsInputInjector::InjectMouseRelative(int32_t deltaX, int32_t deltaY) {
     input.mi.dx = deltaX;
     input.mi.dy = deltaY;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(1, &input, sizeof(INPUT));
+    SubmitInput(input);
 }
 
 void WindowsInputInjector::InjectMouseAbsolute(uint16_t x, uint16_t y) {
@@ -26,7 +45,7 @@ void WindowsInputInjector::InjectMouseAbsolute(uint16_t x, uint16_t y) {
     input.mi.dx = static_cast<LONG>(x);
     input.mi.dy = static_cast<LONG>(y);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-    SendInput(1, &input, sizeof(INPUT));
+    SubmitInput(input);
 }
 
 void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
@@ -55,13 +74,9 @@ void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
         return;
     }
 
-    if (pressed) {
-        pressedMouseButtons_.insert(button);
-    } else {
-        pressedMouseButtons_.erase(button);
+    if (SubmitInput(input)) {
+        pressedMouseButtons_[button] = pressed;
     }
-
-    SendInput(1, &input, sizeof(INPUT));
 }
 
 void WindowsInputInjector::InjectMouseWheel(int32_t deltaX, int32_t deltaY) {
@@ -75,18 +90,20 @@ void WindowsInputInjector::InjectMouseWheel(int32_t deltaX, int32_t deltaY) {
         input.type = INPUT_MOUSE;
         input.mi.dwFlags = MOUSEEVENTF_WHEEL;
         input.mi.mouseData = static_cast<DWORD>(deltaY * WHEEL_DELTA);
-        SendInput(1, &input, sizeof(INPUT));
+        SubmitInput(input);
     }
     if (deltaX != 0) {
         INPUT input = {};
         input.type = INPUT_MOUSE;
         input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
         input.mi.mouseData = static_cast<DWORD>(deltaX * WHEEL_DELTA);
-        SendInput(1, &input, sizeof(INPUT));
+        SubmitInput(input);
     }
 }
 
 void WindowsInputInjector::InjectKeyboard(uint16_t vkCode, bool pressed) {
+    if (vkCode == 0 || vkCode >= pressedKeys_.size()) return;
+
     INPUT input = {};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vkCode;
@@ -101,45 +118,17 @@ void WindowsInputInjector::InjectKeyboard(uint16_t vkCode, bool pressed) {
         input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
 
-    if (pressed) {
-        pressedKeys_.insert(vkCode);
-    } else {
-        pressedKeys_.erase(vkCode);
+    if (SubmitInput(input)) {
+        pressedKeys_[vkCode] = pressed;
     }
-
-    SendInput(1, &input, sizeof(INPUT));
 }
 
 void WindowsInputInjector::ReleaseAll() noexcept {
-    for (uint16_t vk : pressedKeys_) {
-        INPUT input = {};
-        input.type = INPUT_KEYBOARD;
-        input.ki.wVk = vk;
-        input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-        input.ki.dwFlags = KEYEVENTF_KEYUP;
-        if ((vk >= VK_PRIOR && vk <= VK_DOWN) ||
-            vk == VK_INSERT || vk == VK_DELETE ||
-            vk == VK_LWIN || vk == VK_RWIN ||
-            vk == VK_RMENU || vk == VK_RCONTROL ||
-            vk == VK_DIVIDE || vk == VK_NUMLOCK) {
-            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        SendInput(1, &input, sizeof(INPUT));
+    for (std::size_t key = 0; key < pressedKeys_.size(); ++key) {
+        if (pressedKeys_[key]) InjectKeyboard(static_cast<uint16_t>(key), false);
     }
-    pressedKeys_.clear();
 
-    for (uint8_t btn : pressedMouseButtons_) {
-        INPUT input = {};
-        input.type = INPUT_MOUSE;
-        switch (btn) {
-        case 1: input.mi.dwFlags = MOUSEEVENTF_LEFTUP; break;
-        case 2: input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
-        case 3: input.mi.dwFlags = MOUSEEVENTF_RIGHTUP; break;
-        case 4: input.mi.dwFlags = MOUSEEVENTF_XUP; input.mi.mouseData = XBUTTON1; break;
-        case 5: input.mi.dwFlags = MOUSEEVENTF_XUP; input.mi.mouseData = XBUTTON2; break;
-        default: continue;
-        }
-        SendInput(1, &input, sizeof(INPUT));
+    for (std::size_t button = 0; button < pressedMouseButtons_.size(); ++button) {
+        if (pressedMouseButtons_[button]) InjectMouseButton(static_cast<uint8_t>(button), false);
     }
-    pressedMouseButtons_.clear();
 }

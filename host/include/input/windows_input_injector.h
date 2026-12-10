@@ -2,7 +2,7 @@
 
 #include "input/input_injector.h"
 #include <windows.h>
-#include <unordered_set>
+#include <bitset>
 
 class WindowsInputInjector final : public IInputInjector {
 public:
@@ -18,6 +18,6 @@ public:
     void ReleaseAll() noexcept;
 
 private:
-    std::unordered_set<uint16_t> pressedKeys_;
-    std::unordered_set<uint8_t> pressedMouseButtons_;
+    std::bitset<256> pressedKeys_;
+    std::bitset<6> pressedMouseButtons_;
 };

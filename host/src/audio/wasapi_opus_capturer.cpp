@@ -61,7 +61,10 @@ HRESULT STDMETHODCALLTYPE WasapiOpusCapturer::OnDeviceRemoved(LPCWSTR) {
 HRESULT STDMETHODCALLTYPE WasapiOpusCapturer::OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) {
     if (flow == eRender && role == eConsole) {
         if (deviceChangedEvent_) {
-            SetEvent(deviceChangedEvent_);
+            if (!SetEvent(deviceChangedEvent_)) {
+                const DWORD error = GetLastError();
+                notificationError_.store(error ? error : ERROR_GEN_FAILURE, std::memory_order_relaxed);
+            }
         }
     }
     return S_OK;
@@ -271,6 +274,9 @@ void WasapiOpusCapturer::Shutdown() noexcept {
 
 bool WasapiOpusCapturer::Start() {
     if (running_.exchange(true)) return true;
+    if (captureThread_.joinable()) {
+        captureThread_.join();
+    }
     if (!opusEncoder_) {
         running_ = false;
         return false;
@@ -300,8 +306,18 @@ bool WasapiOpusCapturer::Start() {
         std::vector<uint8_t> opusPacket(ProtocolLimits::OPUS_PACKET_BYTES);
 
         while (running_) {
+            if (notificationError_.load(std::memory_order_relaxed) != ERROR_SUCCESS) {
+                const DWORD error = notificationError_.exchange(ERROR_SUCCESS, std::memory_order_relaxed);
+                std::cerr << "[Host Audio] Failed to signal device change: " << error << '\n';
+            }
             if (!deviceReady_) {
-                WaitForSingleObject(deviceChangedEvent_, INFINITE);
+                const DWORD wait = WaitForSingleObject(deviceChangedEvent_, 250);
+                if (wait == WAIT_TIMEOUT) continue;
+                if (wait != WAIT_OBJECT_0) {
+                    const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+                    std::cerr << "[Host Audio] Wait for device change failed: " << error << '\n';
+                    break;
+                }
                 if (!running_) break;
 
                 if (InitializeDevice()) {
@@ -402,20 +418,25 @@ bool WasapiOpusCapturer::Start() {
         if (threadComInit) {
             CoUninitialize();
         }
+        running_.store(false);
     });
 
     return true;
 }
 
 void WasapiOpusCapturer::Stop() noexcept {
-    if (!running_.exchange(false)) return;
-    if (deviceChangedEvent_) {
-        SetEvent(deviceChangedEvent_);
+    const bool wasRunning = running_.exchange(false);
+    if (wasRunning && deviceChangedEvent_ && !SetEvent(deviceChangedEvent_)) {
+        const DWORD error = GetLastError();
+        std::cerr << "[Host Audio] Failed to wake capture thread: " << error << '\n';
     }
-    if (captureThread_.joinable()) {
+    const bool hadCaptureThread = captureThread_.joinable();
+    if (hadCaptureThread) {
         captureThread_.join();
     }
-    if (audioClient_) {
-        audioClient_->Stop();
+    if ((wasRunning || hadCaptureThread) && audioClient_) {
+        if (const HRESULT status = audioClient_->Stop(); FAILED(status)) {
+            std::cerr << "[Host Audio] Failed to stop capture device: " << status << '\n';
+        }
     }
 }

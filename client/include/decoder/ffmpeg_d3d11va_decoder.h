@@ -1,6 +1,7 @@
 #pragma once
 
 #include "decoder/video_decoder.h"
+#include <chrono>
 #include <wrl/client.h>
 
 extern "C" {
@@ -19,8 +20,8 @@ public:
     bool Initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void Shutdown() noexcept override;
 
-    bool Decode(std::span<const uint8_t> paddedFrame, bool render = true) override;
-    void Flush() noexcept override;
+    DecodeStatus Decode(std::span<const uint8_t> paddedFrame, bool render = true) override;
+    bool Flush() noexcept override;
     void SetFrameCallback(std::function<void(const DecodedFrame&)> callback) override {
         frameCallback_ = std::move(callback);
     }
@@ -28,6 +29,9 @@ public:
 private:
     static AVPixelFormat GetHwFormat(AVCodecContext* ctx, const AVPixelFormat* pix_fmts);
     bool InitializeHardwareContext();
+    int ReceiveFrames(bool render);
+    DecodeStatus ReportDecodeError(const char* operation, int error);
+    std::chrono::steady_clock::time_point lastRejectedFrameLog_{};
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;

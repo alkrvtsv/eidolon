@@ -59,6 +59,7 @@ private:
     std::atomic<bool> running_{false};
     std::thread captureThread_;
     HANDLE deviceChangedEvent_{nullptr};
+    std::atomic<DWORD> notificationError_{ERROR_SUCCESS};
     std::atomic<ULONG> refCount_{1};
 
     std::function<void(const uint8_t*, size_t)> encodedAudioCallback_;

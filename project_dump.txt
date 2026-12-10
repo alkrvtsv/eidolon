@@ -35,6 +35,7 @@ eidolon/
 │   ├── include
 │   │   ├── mmcss.h
 │   │   ├── protocol.h
+│   │   ├── rtc_send.h
 │   │   ├── session_execution.h
 │   │   ├── signaling_message.h
 │   │   └── spsc_queue.h
@@ -295,6 +296,7 @@ private:
 #pragma once
 
 #include "decoder/video_decoder.h"
+#include <chrono>
 #include <wrl/client.h>
 
 extern "C" {
@@ -313,8 +315,8 @@ public:
     bool Initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void Shutdown() noexcept override;
 
-    bool Decode(std::span<const uint8_t> paddedFrame, bool render = true) override;
-    void Flush() noexcept override;
+    DecodeStatus Decode(std::span<const uint8_t> paddedFrame, bool render = true) override;
+    bool Flush() noexcept override;
     void SetFrameCallback(std::function<void(const DecodedFrame&)> callback) override {
         frameCallback_ = std::move(callback);
     }
@@ -322,6 +324,9 @@ public:
 private:
     static AVPixelFormat GetHwFormat(AVCodecContext* ctx, const AVPixelFormat* pix_fmts);
     bool InitializeHardwareContext();
+    int ReceiveFrames(bool render);
+    DecodeStatus ReportDecodeError(const char* operation, int error);
+    std::chrono::steady_clock::time_point lastRejectedFrameLog_{};
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
@@ -354,6 +359,12 @@ struct DecodedFrame {
     uint32_t height{0};
 };
 
+enum class DecodeStatus {
+    Accepted,
+    Rejected,
+    Failed
+};
+
 class IVideoDecoder {
 public:
     virtual ~IVideoDecoder() noexcept = default;
@@ -361,8 +372,8 @@ public:
     virtual bool Initialize(ID3D11Device* device, ID3D11DeviceContext* context) = 0;
     virtual void Shutdown() noexcept = 0;
 
-    virtual bool Decode(std::span<const uint8_t> paddedFrame, bool render = true) = 0;
-    virtual void Flush() noexcept = 0;
+    virtual DecodeStatus Decode(std::span<const uint8_t> paddedFrame, bool render = true) = 0;
+    virtual bool Flush() noexcept = 0;
     virtual void SetFrameCallback(std::function<void(const DecodedFrame&)> callback) = 0;
 };
 
@@ -760,6 +771,7 @@ public:
 14. *client/src/main.cpp*
 ```
 #include "protocol.h"
+#include "rtc_send.h"
 #include "mmcss.h"
 #include "spsc_queue.h"
 #include "signaling_message.h"
@@ -776,6 +788,7 @@ public:
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <thread>
 #include <atomic>
@@ -812,15 +825,40 @@ struct CursorShapeEventData {
 };
 
 template <typename T>
-static void PushOwnedEvent(Uint32 eventType, std::unique_ptr<T> data) {
-    auto* payload = data.release();
-    SDL_Event event{};
-    event.type = eventType;
-    event.user.data1 = payload;
-    if (SDL_PushEvent(&event) != 1) {
-        delete payload;
+class PendingSdlEvents {
+public:
+    void Push(Uint32 eventType, std::unique_ptr<T> data) {
+        auto* payload = data.get();
+        {
+            std::lock_guard lock(mutex_);
+            pending_.emplace(payload, std::move(data));
+        }
+
+        SDL_Event event{};
+        event.type = eventType;
+        event.user.data1 = payload;
+        const int result = SDL_PushEvent(&event);
+        if (result != 1) {
+            Take(payload);
+            if (result < 0 && !reportedFailure_.exchange(true, std::memory_order_relaxed)) {
+                std::cerr << "[Client SDL] Failed to queue cursor update: " << SDL_GetError() << '\n';
+            }
+        } else {
+            reportedFailure_.store(false, std::memory_order_relaxed);
+        }
     }
-}
+
+    std::unique_ptr<T> Take(void* payload) {
+        std::lock_guard lock(mutex_);
+        auto entry = pending_.extract(static_cast<T*>(payload));
+        return entry.empty() ? nullptr : std::move(entry.mapped());
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_map<T*, std::unique_ptr<T>> pending_;
+    std::atomic<bool> reportedFailure_{false};
+};
 
 class SdlRuntime {
 public:
@@ -873,6 +911,8 @@ int main(int argc, char* argv[]) try {
         return -1;
     }
     Uint32 cursorPositionEventId = cursorShapeEventId + 1;
+    PendingSdlEvents<CursorShapeEventData> cursorShapes;
+    PendingSdlEvents<CursorPositionMessage> cursorPositions;
 
     uint32_t windowWidth = screenWidth;
     uint32_t windowHeight = screenHeight;
@@ -892,13 +932,28 @@ int main(int argc, char* argv[]) try {
     }
     const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> windowOwner(window, SDL_DestroyWindow);
 
-    SDL_SysWMinfo wmInfo;
+    SDL_SysWMinfo wmInfo{};
     SDL_VERSION(&wmInfo.version);
-    SDL_GetWindowWMInfo(window, &wmInfo);
+    if (SDL_GetWindowWMInfo(window, &wmInfo) != SDL_TRUE) {
+        std::cerr << "[Client SDL] SDL_GetWindowWMInfo failed: " << SDL_GetError() << '\n';
+        return -1;
+    }
+    if (wmInfo.subsystem != SDL_SYSWM_WINDOWS || !wmInfo.info.win.window) {
+        std::cerr << "[Client SDL] No Windows window handle\n";
+        return -1;
+    }
     HWND hwnd = wmInfo.info.win.window;
 
     RECT clientRect = {};
-    GetClientRect(hwnd, &clientRect);
+    if (!GetClientRect(hwnd, &clientRect)) {
+        const auto error = GetLastError();
+        std::cerr << "[Client ERROR] GetClientRect failed: " << error << '\n';
+        return -1;
+    }
+    if (clientRect.right <= clientRect.left || clientRect.bottom <= clientRect.top) {
+        std::cerr << "[Client ERROR] Window has no drawable area\n";
+        return -1;
+    }
     windowWidth = clientRect.right - clientRect.left;
     windowHeight = clientRect.bottom - clientRect.top;
 
@@ -1020,9 +1075,16 @@ int main(int argc, char* argv[]) try {
 
     const float targetIntervalMs = 1000.0f / static_cast<float>(screenRefreshRate > 0 ? screenRefreshRate : 60);
 
+    auto signalVideo = [&]() noexcept {
+        if (SetEvent(videoEvent)) return;
+        const DWORD error = GetLastError();
+        if (!renderFailed.exchange(true, std::memory_order_relaxed)) {
+            std::cerr << "[Client ERROR] SetEvent(videoEvent) failed: " << error << '\n';
+        }
+    };
     auto requestDecoderReset = [&]() {
         recoveryGeneration.fetch_add(1, std::memory_order_release);
-        SetEvent(videoEvent);
+        signalVideo();
     };
     rtc::WebSocket ws;
     auto signalingCallbacks = std::make_shared<SessionGate>();
@@ -1039,23 +1101,16 @@ int main(int argc, char* argv[]) try {
         }
 
         renderRunning.store(false, std::memory_order_relaxed);
-        SetEvent(videoEvent);
+        signalVideo();
         if (renderThread.joinable()) {
             renderThread.join();
         }
 
-        SDL_Event pendingEvent;
-        while (SDL_PeepEvents(&pendingEvent, 1, SDL_GETEVENT, cursorShapeEventId, cursorPositionEventId) == 1) {
-            if (pendingEvent.type == cursorShapeEventId) {
-                delete static_cast<CursorShapeEventData*>(pendingEvent.user.data1);
-            } else {
-                delete static_cast<CursorPositionMessage*>(pendingEvent.user.data1);
-            }
-        }
+        SDL_FlushEvents(cursorShapeEventId, cursorPositionEventId);
     };
     const std::unique_ptr<WebRTCClient, decltype(stopRuntime)> runtimeScope(&client, stopRuntime);
 
-    renderThread = std::thread([&]() {
+    auto renderVideo = [&]() {
         MMCSSScopedTask mmcss(L"Games");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
@@ -1064,13 +1119,18 @@ int main(int argc, char* argv[]) try {
         auto applyPendingReset = [&]() {
             const auto requested = recoveryGeneration.load(std::memory_order_acquire);
             if (decoderGeneration != requested) {
-                decoder.Flush();
+                if (!decoder.Flush()) {
+                    std::cerr << "[Client ERROR] Decoder reset failed\n";
+                    renderFailed.store(true, std::memory_order_relaxed);
+                    return false;
+                }
                 decoderGeneration = requested;
             }
+            return true;
         };
 
         while (renderRunning.load(std::memory_order_relaxed) && !renderFailed.load(std::memory_order_relaxed)) {
-            applyPendingReset();
+            if (!applyPendingReset()) break;
             if (pendingResize.exchange(false)) {
                 uint32_t w = targetWidth.load();
                 uint32_t h = targetHeight.load();
@@ -1087,8 +1147,15 @@ int main(int argc, char* argv[]) try {
             }
 
             while (videoQueue.Empty() && renderRunning.load(std::memory_order_relaxed) &&
+                   !renderFailed.load(std::memory_order_relaxed) &&
                    decoderGeneration == recoveryGeneration.load(std::memory_order_acquire)) {
             DWORD waitRes = WaitForSingleObject(videoEvent, 16);
+            if (waitRes != WAIT_OBJECT_0 && waitRes != WAIT_TIMEOUT) {
+                const DWORD error = waitRes == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+                std::cerr << "[Client ERROR] Wait for video event failed: " << error << '\n';
+                renderFailed.store(true, std::memory_order_relaxed);
+                break;
+            }
             if (waitRes == WAIT_TIMEOUT && client.IsConnected()) {
                 auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1110,7 +1177,7 @@ int main(int argc, char* argv[]) try {
             }
         }
 
-        if (!renderRunning.load(std::memory_order_relaxed)) {
+        if (!renderRunning.load(std::memory_order_relaxed) || renderFailed.load(std::memory_order_relaxed)) {
             break;
         }
 
@@ -1120,7 +1187,7 @@ int main(int argc, char* argv[]) try {
 
         EncodedVideoPacket pkt;
         if (videoQueue.Pop(pkt)) {
-            applyPendingReset();
+            if (!applyPendingReset()) break;
             if (pkt.generation != decoderGeneration) {
                 continue;
             }
@@ -1150,7 +1217,10 @@ int main(int argc, char* argv[]) try {
             metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
-            decoder.Decode(pkt.data, true);
+            if (decoder.Decode(pkt.data, true) == DecodeStatus::Failed) {
+                renderFailed.store(true, std::memory_order_relaxed);
+                break;
+            }
         } else {
             auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1175,6 +1245,14 @@ int main(int argc, char* argv[]) try {
                 presentedFrames = 0;
                 lastFpsTime = now;
             }
+        }
+    };
+    renderThread = std::thread([renderVideo, &renderFailed] {
+        try {
+            renderVideo();
+        } catch (const std::exception& error) {
+            std::cerr << "[Client ERROR] Video worker failed: " << error.what() << '\n';
+            renderFailed.store(true, std::memory_order_relaxed);
         }
     });
 
@@ -1208,7 +1286,7 @@ int main(int argc, char* argv[]) try {
         pkt.data.resize(size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
         pkt.captureTimestampUs = timestampUs;
         if (videoQueue.Push(std::move(pkt))) {
-            SetEvent(videoEvent);
+            signalVideo();
         } else {
             clientQueuePushFails.fetch_add(1, std::memory_order_relaxed);
             requestDecoderReset();
@@ -1220,19 +1298,21 @@ int main(int argc, char* argv[]) try {
         audioPlayer.DecodeAndPlay(data, size);
     });
 
-    client.SetCursorShapeCallback([cursorShapeEventId](const CursorShapeMessage& shape, const uint8_t* data) {
+    client.SetCursorShapeCallback([&cursorShapes, cursorShapeEventId](const CursorShapeMessage& shape, const uint8_t* data) {
         auto eventData = std::make_unique<CursorShapeEventData>();
         eventData->shape = shape;
         eventData->pixels.assign(data, data + shape.dataSize);
-        PushOwnedEvent(cursorShapeEventId, std::move(eventData));
+        cursorShapes.Push(cursorShapeEventId, std::move(eventData));
     });
-    client.SetCursorPositionCallback([cursorPositionEventId](const CursorPositionMessage& pos) {
-        PushOwnedEvent(cursorPositionEventId, std::make_unique<CursorPositionMessage>(pos));
+    client.SetCursorPositionCallback([&cursorPositions, cursorPositionEventId](const CursorPositionMessage& pos) {
+        cursorPositions.Push(cursorPositionEventId, std::make_unique<CursorPositionMessage>(pos));
     });
 
     ws.onOpen(SessionGate::Guard(signalingCallbacks, [&]() {
         std::cout << "[Client WS] Connected, registering as client..." << std::endl;
-        ws.send(MakeSignalingRegistration("client").dump());
+        if (TrySendRtc(ws, MakeSignalingRegistration("client").dump(), "Register Client") == RtcSendResult::Failed) {
+            client.OnSignalingDisconnected();
+        }
     }));
 
     ws.onMessage(SessionGate::Guard(signalingCallbacks, [&](std::variant<rtc::binary, std::string> data) {
@@ -1253,7 +1333,9 @@ int main(int argc, char* argv[]) try {
     }));
 
     client.SetSignalingSender([&](const std::string& msg) {
-        if (ws.isOpen()) ws.send(msg);
+        if (ws.isOpen() && TrySendRtc(ws, msg, "Send Client signaling message") == RtcSendResult::Failed) {
+            client.OnSignalingDisconnected();
+        }
     });
 
     ws.open(signalingUrl);
@@ -1264,12 +1346,12 @@ int main(int argc, char* argv[]) try {
     while (running && !renderFailed.load(std::memory_order_relaxed)) {
         while (!renderFailed.load(std::memory_order_relaxed) && SDL_PollEvent(&event)) {
             if (event.type == cursorShapeEventId) {
-                std::unique_ptr<CursorShapeEventData> eventData(static_cast<CursorShapeEventData*>(event.user.data1));
+                auto eventData = cursorShapes.Take(event.user.data1);
                 if (eventData) {
                     inputHandler.UpdateCursorShape(eventData->shape, eventData->pixels.data());
                 }
             } else if (event.type == cursorPositionEventId) {
-                std::unique_ptr<CursorPositionMessage> posData(static_cast<CursorPositionMessage*>(event.user.data1));
+                auto posData = cursorPositions.Take(event.user.data1);
                 if (posData) {
                     inputHandler.UpdateCursorPosition(*posData);
                 }
@@ -1282,7 +1364,7 @@ int main(int argc, char* argv[]) try {
 
                 if (isCtrl && isShift && event.key.keysym.scancode == SDL_SCANCODE_H) {
                     toggleHudRequested.store(true);
-                    SetEvent(videoEvent);
+                    signalVideo();
                 } else if (isCtrl && isShift && event.key.keysym.scancode == SDL_SCANCODE_L) {
                     if (!isLogging.load()) {
                         std::lock_guard<std::mutex> lock(logMutex);
@@ -1319,7 +1401,7 @@ int main(int argc, char* argv[]) try {
                 targetWidth.store(w);
                 targetHeight.store(h);
                 pendingResize.store(true);
-                SetEvent(videoEvent);
+                signalVideo();
             } else {
                 inputHandler.ProcessEvent(event);
             }
@@ -1338,6 +1420,7 @@ int main(int argc, char* argv[]) try {
 15. *client/src/audio/sdl_opus_player.cpp*
 ```
 #include "audio/sdl_opus_player.h"
+#include <chrono>
 #include <iostream>
 
 SDLOpusPlayer::SDLOpusPlayer() = default;
@@ -1437,7 +1520,15 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
     }
 
     uint32_t bytesToWrite = static_cast<uint32_t>(samplesDecoded * kChannels * sizeof(float));
-    return SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0;
+    if (SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0) return true;
+
+    static thread_local auto nextReport = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= nextReport) {
+        std::cerr << "[Client SDL] Failed to queue audio: " << SDL_GetError() << '\n';
+        nextReport = now + std::chrono::seconds(1);
+    }
+    return false;
 }
 
 ```
@@ -1448,6 +1539,16 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
 #include <algorithm>
 #include <limits>
 #include <iostream>
+
+namespace {
+
+void LogAvError(const char* operation, int error) {
+    char details[AV_ERROR_MAX_STRING_SIZE]{};
+    av_strerror(error, details, sizeof(details));
+    std::cerr << "[Client FFmpeg] " << operation << " failed: " << details << " (" << error << ")\n";
+}
+
+}
 
 FFmpegD3D11VADecoder::FFmpegD3D11VADecoder() = default;
 
@@ -1479,7 +1580,8 @@ bool FFmpegD3D11VADecoder::InitializeHardwareContext() {
     d3d11ctx->lock = nullptr;
     d3d11ctx->unlock = nullptr;
 
-    if (av_hwdevice_ctx_init(hwDeviceCtx_) < 0) {
+    if (const int status = av_hwdevice_ctx_init(hwDeviceCtx_); status < 0) {
+        LogAvError("av_hwdevice_ctx_init", status);
         av_buffer_unref(&hwDeviceCtx_);
         return false;
     }
@@ -1523,12 +1625,18 @@ bool FFmpegD3D11VADecoder::Initialize(ID3D11Device* device, ID3D11DeviceContext*
     }
 
     codecContext_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
+    if (!codecContext_->hw_device_ctx) {
+        LogAvError("av_buffer_ref", AVERROR(ENOMEM));
+        Shutdown();
+        return false;
+    }
     codecContext_->get_format = GetHwFormat;
     codecContext_->flags |= AV_CODEC_FLAG_LOW_DELAY;
     codecContext_->flags2 |= AV_CODEC_FLAG2_FAST;
     codecContext_->thread_count = 1;
 
-    if (avcodec_open2(codecContext_, codec_, nullptr) < 0) {
+    if (const int status = avcodec_open2(codecContext_, codec_, nullptr); status < 0) {
+        LogAvError("avcodec_open2", status);
         Shutdown();
         return false;
     }
@@ -1544,14 +1652,19 @@ bool FFmpegD3D11VADecoder::Initialize(ID3D11Device* device, ID3D11DeviceContext*
     return true;
 }
 
-void FFmpegD3D11VADecoder::Flush() noexcept {
-    if (codecContext_) {
-        avcodec_flush_buffers(codecContext_);
+bool FFmpegD3D11VADecoder::Flush() noexcept {
+    if (!codecContext_ || !codec_ || !parserContext_) {
+        return false;
     }
-    if (parserContext_) {
-        av_parser_close(parserContext_);
-        parserContext_ = av_parser_init(codec_->id);
+    auto* parser = av_parser_init(codec_->id);
+    if (!parser) {
+        std::cerr << "[Client FFmpeg] Failed to recreate HEVC parser\n";
+        return false;
     }
+    avcodec_flush_buffers(codecContext_);
+    av_parser_close(parserContext_);
+    parserContext_ = parser;
+    return true;
 }
 
 void FFmpegD3D11VADecoder::Shutdown() noexcept {
@@ -1585,16 +1698,55 @@ void FFmpegD3D11VADecoder::Shutdown() noexcept {
     device_.Reset();
 }
 
-bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool render) {
-    if (!codecContext_ || !parserContext_ || !packet_ || !frame_ || paddedFrame.size() <= AV_INPUT_BUFFER_PADDING_SIZE) {
-        return false;
+DecodeStatus FFmpegD3D11VADecoder::ReportDecodeError(const char* operation, int error) {
+    if (error == AVERROR_INVALIDDATA) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastRejectedFrameLog_ >= std::chrono::seconds(1)) {
+            LogAvError(operation, error);
+            lastRejectedFrameLog_ = now;
+        }
+        return DecodeStatus::Rejected;
+    }
+    LogAvError(operation, error);
+    return DecodeStatus::Failed;
+}
+
+int FFmpegD3D11VADecoder::ReceiveFrames(bool render) {
+    for (;;) {
+        const int status = avcodec_receive_frame(codecContext_, frame_);
+        if (status < 0) return status;
+
+        if (frame_->format != AV_PIX_FMT_D3D11 || !frame_->data[0] || frame_->width <= 0 || frame_->height <= 0) {
+            av_frame_unref(frame_);
+            return AVERROR(EINVAL);
+        }
+
+        if (render && frameCallback_) {
+            DecodedFrame decodedFrame;
+            decodedFrame.texture = reinterpret_cast<ID3D11Texture2D*>(frame_->data[0]);
+            decodedFrame.subresourceIndex = static_cast<uint32_t>(reinterpret_cast<intptr_t>(frame_->data[1]));
+            decodedFrame.width = static_cast<uint32_t>(frame_->width);
+            decodedFrame.height = static_cast<uint32_t>(frame_->height);
+            frameCallback_(decodedFrame);
+        }
+
+        av_frame_unref(frame_);
+    }
+}
+
+DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool render) {
+    if (!codecContext_ || !parserContext_ || !packet_ || !frame_) {
+        return ReportDecodeError("Decode initialization", AVERROR(EINVAL));
+    }
+    if (paddedFrame.size() <= AV_INPUT_BUFFER_PADDING_SIZE) {
+        return ReportDecodeError("Decode input", AVERROR_INVALIDDATA);
     }
 
     const auto size = paddedFrame.size() - AV_INPUT_BUFFER_PADDING_SIZE;
     const auto padding = paddedFrame.last(AV_INPUT_BUFFER_PADDING_SIZE);
     if (size > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
         std::any_of(padding.begin(), padding.end(), [](uint8_t value) { return value != 0; })) {
-        return false;
+        return ReportDecodeError("Decode input", AVERROR_INVALIDDATA);
     }
 
     const uint8_t* parseData = paddedFrame.data();
@@ -1613,8 +1765,11 @@ bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool ren
             0
         );
 
-        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0)) {
-            return false;
+        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0) ||
+            packet_->size < 0 || (packet_->size > 0 && !packet_->data)) {
+            av_packet_unref(packet_);
+            const int error = parsedBytes == AVERROR(ENOMEM) ? parsedBytes : AVERROR_INVALIDDATA;
+            return ReportDecodeError("av_parser_parse2", error);
         }
 
         parseData += parsedBytes;
@@ -1625,42 +1780,26 @@ bool FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool ren
         }
 
         int sendResult = avcodec_send_packet(codecContext_, packet_);
-        if (sendResult < 0) {
-            av_packet_unref(packet_);
-            return false;
-        }
-
-        while (sendResult >= 0) {
-            int receiveResult = avcodec_receive_frame(codecContext_, frame_);
-            if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF) {
-                break;
-            }
-
-            if (receiveResult < 0) {
+        if (sendResult == AVERROR(EAGAIN)) {
+            const int receiveResult = ReceiveFrames(render);
+            if (receiveResult != AVERROR(EAGAIN)) {
                 av_packet_unref(packet_);
-                return false;
+                return ReportDecodeError("avcodec_receive_frame", receiveResult);
             }
-
-            if (render && frame_->format == AV_PIX_FMT_D3D11 && frameCallback_) {
-                auto* texture = reinterpret_cast<ID3D11Texture2D*>(frame_->data[0]);
-                auto subresourceIndex = static_cast<uint32_t>(reinterpret_cast<intptr_t>(frame_->data[1]));
-
-                DecodedFrame decodedFrame;
-                decodedFrame.texture = texture;
-                decodedFrame.subresourceIndex = subresourceIndex;
-                decodedFrame.width = static_cast<uint32_t>(frame_->width);
-                decodedFrame.height = static_cast<uint32_t>(frame_->height);
-
-                frameCallback_(decodedFrame);
-            }
-
-            av_frame_unref(frame_);
+            sendResult = avcodec_send_packet(codecContext_, packet_);
+        }
+        av_packet_unref(packet_);
+        if (sendResult < 0) {
+            return ReportDecodeError("avcodec_send_packet", sendResult);
         }
 
-        av_packet_unref(packet_);
+        const int receiveResult = ReceiveFrames(render);
+        if (receiveResult != AVERROR(EAGAIN)) {
+            return ReportDecodeError("avcodec_receive_frame", receiveResult);
+        }
     }
 
-    return true;
+    return DecodeStatus::Accepted;
 }
 
 ```
@@ -2040,6 +2179,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
 18. *client/src/network/webrtc_client.cpp*
 ```
 #include "network/webrtc_client.h"
+#include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
 #include <iostream>
@@ -2195,7 +2335,7 @@ void WebRTCClient::CheckAndSendFeedback() {
             msg.frameJitterMs = 0;
 
             const auto bytes = WriteProtocolMessage(msg);
-            control->send(rtc::binary(bytes.begin(), bytes.end()));
+            TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send network feedback");
         }
 
         periodReceivedPackets_ = 0;
@@ -2585,11 +2725,15 @@ void WebRTCClient::SendInputData(const uint8_t* data, size_t size) {
     SessionGate::Operation operation(session_.load());
     if (!operation || !data || size == 0) return;
     if (auto input = inputChannel_.load(); input && input->isOpen()) {
-        rtc::binary payload(
-            reinterpret_cast<const std::byte*>(data),
-            reinterpret_cast<const std::byte*>(data + size)
-        );
-        input->send(std::move(payload));
+        try {
+            rtc::binary payload(
+                reinterpret_cast<const std::byte*>(data),
+                reinterpret_cast<const std::byte*>(data + size)
+            );
+            TrySendRtc(*input, std::move(payload), "Send input");
+        } catch (const std::exception& error) {
+            ReportRtcSendFailure("Allocate input message", error);
+        }
     }
 }
 
@@ -2603,11 +2747,12 @@ void WebRTCClient::ApplyClientConfig(const ClientConfigMessage& config) {
 
     if (auto control = controlChannel_.load(); control && control->isOpen()) {
         const auto bytes = WriteProtocolMessage(config);
-        control->send(rtc::binary(bytes.begin(), bytes.end()));
-        std::cout << "[WebRTC Client] Sent ClientConfig: "
-                  << config.width << "x" << config.height
-                  << " @" << config.refreshRate << "Hz, Max Bitrate: "
-                  << config.maxBitrateKbps << " kbps" << std::endl;
+        if (TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send client configuration") == RtcSendResult::Sent) {
+            std::cout << "[WebRTC Client] Sent ClientConfig: "
+                      << config.width << "x" << config.height
+                      << " @" << config.refreshRate << "Hz, Max Bitrate: "
+                      << config.maxBitrateKbps << " kbps" << std::endl;
+        }
     }
 }
 
@@ -2619,7 +2764,7 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     msg.firstSeq = firstSeq;
     msg.count = (std::min)(count, ProtocolLimits::NACK_PACKETS);
     const auto bytes = WriteProtocolMessage(msg);
-    control->send(rtc::binary(bytes.begin(), bytes.end()));
+    TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK");
 }
 
 void WebRTCClient::NotifyFrameDropped() {
@@ -2636,7 +2781,7 @@ void WebRTCClient::RequestIDR() {
         ControlCommandMessage msg;
         msg.command = ControlCommandType::RequestIDR;
         const auto bytes = WriteProtocolMessage(msg);
-        control->send(rtc::binary(bytes.begin(), bytes.end()));
+        TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR");
     }
 }
 
@@ -3522,7 +3667,43 @@ inline bool IsValidCursorShape(const CursorShapeMessage& shape, std::size_t payl
 
 ```
 
-23. *common/include/session_execution.h*
+23. *common/include/rtc_send.h*
+```
+#pragma once
+
+#include <chrono>
+#include <exception>
+#include <iostream>
+#include <utility>
+
+enum class RtcSendResult {
+    Sent,
+    NotImmediate,
+    Failed
+};
+
+inline void ReportRtcSendFailure(const char* operation, const std::exception& error) {
+    static thread_local auto lastReport = std::chrono::steady_clock::time_point::min();
+    const auto now = std::chrono::steady_clock::now();
+    if (lastReport == std::chrono::steady_clock::time_point::min() || now - lastReport >= std::chrono::seconds(1)) {
+        std::cerr << "[WebRTC] " << operation << " failed: " << error.what() << '\n';
+        lastReport = now;
+    }
+}
+
+template <typename Sender, typename Payload>
+RtcSendResult TrySendRtc(Sender& sender, Payload&& payload, const char* operation) {
+    try {
+        return sender.send(std::forward<Payload>(payload)) ? RtcSendResult::Sent : RtcSendResult::NotImmediate;
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure(operation, error);
+        return RtcSendResult::Failed;
+    }
+}
+
+```
+
+24. *common/include/session_execution.h*
 ```
 #pragma once
 
@@ -3709,7 +3890,7 @@ void CloseSessionTransport(std::shared_ptr<Transport> transport) noexcept {
 
 ```
 
-24. *common/include/signaling_message.h*
+25. *common/include/signaling_message.h*
 ```
 #pragma once
 
@@ -3793,7 +3974,7 @@ inline void ApplyPendingIceCandidates(rtc::PeerConnection& connection, std::vect
 
 ```
 
-25. *common/include/spsc_queue.h*
+26. *common/include/spsc_queue.h*
 ```
 #pragma once
 
@@ -3884,7 +4065,7 @@ private:
 #endif
 ```
 
-26. *common/tests/protocol_format.cpp*
+27. *common/tests/protocol_format.cpp*
 ```
 #include "protocol.h"
 
@@ -3934,7 +4115,7 @@ static_assert(MatchesFormat(NackMessage{MessageType::NackRequest, 0xFFFF, 64},
 
 ```
 
-27. *host/CMakeLists.txt*
+28. *host/CMakeLists.txt*
 ```
 find_package(LibDataChannel CONFIG REQUIRED)
 find_package(Opus CONFIG REQUIRED)
@@ -3975,7 +4156,7 @@ target_link_libraries(eidolon_host PRIVATE
 )
 ```
 
-28. *host/include/audio/audio_capturer.h*
+29. *host/include/audio/audio_capturer.h*
 ```
 #pragma once
 
@@ -3996,7 +4177,7 @@ public:
 };
 ```
 
-29. *host/include/audio/wasapi_opus_capturer.h*
+30. *host/include/audio/wasapi_opus_capturer.h*
 ```
 #pragma once
 
@@ -4059,13 +4240,15 @@ private:
     std::atomic<bool> running_{false};
     std::thread captureThread_;
     HANDLE deviceChangedEvent_{nullptr};
+    std::atomic<DWORD> notificationError_{ERROR_SUCCESS};
     std::atomic<ULONG> refCount_{1};
 
     std::function<void(const uint8_t*, size_t)> encodedAudioCallback_;
 };
+
 ```
 
-30. *host/include/capture/dxgi_capturer.h*
+31. *host/include/capture/dxgi_capturer.h*
 ```
 #pragma once
 
@@ -4138,7 +4321,7 @@ private:
 
 ```
 
-31. *host/include/capture/frame_capturer.h*
+32. *host/include/capture/frame_capturer.h*
 ```
 #pragma once
 
@@ -4174,7 +4357,7 @@ public:
 };
 ```
 
-32. *host/include/color_converter/color_converter.h*
+33. *host/include/color_converter/color_converter.h*
 ```
 #pragma once
 
@@ -4196,7 +4379,7 @@ public:
 };
 ```
 
-33. *host/include/color_converter/d3d11_video_processor.h*
+34. *host/include/color_converter/d3d11_video_processor.h*
 ```
 #pragma once
 
@@ -4242,7 +4425,7 @@ private:
 };
 ```
 
-34. *host/include/encoder/nvenc_encoder.h*
+35. *host/include/encoder/nvenc_encoder.h*
 ```
 #pragma once
 
@@ -4330,7 +4513,7 @@ private:
 
 ```
 
-35. *host/include/encoder/video_encoder.h*
+36. *host/include/encoder/video_encoder.h*
 ```
 #pragma once
 
@@ -4385,7 +4568,7 @@ public:
 
 ```
 
-36. *host/include/input/input_injector.h*
+37. *host/include/input/input_injector.h*
 ```
 #pragma once
 
@@ -4404,13 +4587,13 @@ public:
 };
 ```
 
-37. *host/include/input/windows_input_injector.h*
+38. *host/include/input/windows_input_injector.h*
 ```
 #pragma once
 
 #include "input/input_injector.h"
 #include <windows.h>
-#include <unordered_set>
+#include <bitset>
 
 class WindowsInputInjector final : public IInputInjector {
 public:
@@ -4426,12 +4609,13 @@ public:
     void ReleaseAll() noexcept;
 
 private:
-    std::unordered_set<uint16_t> pressedKeys_;
-    std::unordered_set<uint8_t> pressedMouseButtons_;
+    std::bitset<256> pressedKeys_;
+    std::bitset<6> pressedMouseButtons_;
 };
+
 ```
 
-38. *host/include/network/signaling_client.h*
+39. *host/include/network/signaling_client.h*
 ```
 #pragma once
 
@@ -4468,7 +4652,7 @@ private:
 
 ```
 
-39. *host/include/network/webrtc_streamer.h*
+40. *host/include/network/webrtc_streamer.h*
 ```
 #pragma once
 
@@ -4577,7 +4761,7 @@ private:
 
 ```
 
-40. *host/src/main.cpp*
+41. *host/src/main.cpp*
 ```
 #include "protocol.h"
 #include "mmcss.h"
@@ -4935,10 +5119,7 @@ int main() {
             }
             if (status == CaptureStatus::Error) return -1;
             if (status == CaptureStatus::Timeout) {
-                INPUT in = {};
-                in.type = INPUT_MOUSE;
-                in.mi.dwFlags = MOUSEEVENTF_MOVE;
-                SendInput(1, &in, sizeof(INPUT));
+                inputInjector.InjectMouseRelative(0, 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }
@@ -5052,7 +5233,7 @@ int main() {
 
 ```
 
-41. *host/src/audio/wasapi_opus_capturer.cpp*
+42. *host/src/audio/wasapi_opus_capturer.cpp*
 ```
 #include "audio/wasapi_opus_capturer.h"
 #include "protocol.h"
@@ -5117,7 +5298,10 @@ HRESULT STDMETHODCALLTYPE WasapiOpusCapturer::OnDeviceRemoved(LPCWSTR) {
 HRESULT STDMETHODCALLTYPE WasapiOpusCapturer::OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) {
     if (flow == eRender && role == eConsole) {
         if (deviceChangedEvent_) {
-            SetEvent(deviceChangedEvent_);
+            if (!SetEvent(deviceChangedEvent_)) {
+                const DWORD error = GetLastError();
+                notificationError_.store(error ? error : ERROR_GEN_FAILURE, std::memory_order_relaxed);
+            }
         }
     }
     return S_OK;
@@ -5327,6 +5511,9 @@ void WasapiOpusCapturer::Shutdown() noexcept {
 
 bool WasapiOpusCapturer::Start() {
     if (running_.exchange(true)) return true;
+    if (captureThread_.joinable()) {
+        captureThread_.join();
+    }
     if (!opusEncoder_) {
         running_ = false;
         return false;
@@ -5356,8 +5543,18 @@ bool WasapiOpusCapturer::Start() {
         std::vector<uint8_t> opusPacket(ProtocolLimits::OPUS_PACKET_BYTES);
 
         while (running_) {
+            if (notificationError_.load(std::memory_order_relaxed) != ERROR_SUCCESS) {
+                const DWORD error = notificationError_.exchange(ERROR_SUCCESS, std::memory_order_relaxed);
+                std::cerr << "[Host Audio] Failed to signal device change: " << error << '\n';
+            }
             if (!deviceReady_) {
-                WaitForSingleObject(deviceChangedEvent_, INFINITE);
+                const DWORD wait = WaitForSingleObject(deviceChangedEvent_, 250);
+                if (wait == WAIT_TIMEOUT) continue;
+                if (wait != WAIT_OBJECT_0) {
+                    const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+                    std::cerr << "[Host Audio] Wait for device change failed: " << error << '\n';
+                    break;
+                }
                 if (!running_) break;
 
                 if (InitializeDevice()) {
@@ -5458,27 +5655,32 @@ bool WasapiOpusCapturer::Start() {
         if (threadComInit) {
             CoUninitialize();
         }
+        running_.store(false);
     });
 
     return true;
 }
 
 void WasapiOpusCapturer::Stop() noexcept {
-    if (!running_.exchange(false)) return;
-    if (deviceChangedEvent_) {
-        SetEvent(deviceChangedEvent_);
+    const bool wasRunning = running_.exchange(false);
+    if (wasRunning && deviceChangedEvent_ && !SetEvent(deviceChangedEvent_)) {
+        const DWORD error = GetLastError();
+        std::cerr << "[Host Audio] Failed to wake capture thread: " << error << '\n';
     }
-    if (captureThread_.joinable()) {
+    const bool hadCaptureThread = captureThread_.joinable();
+    if (hadCaptureThread) {
         captureThread_.join();
     }
-    if (audioClient_) {
-        audioClient_->Stop();
+    if ((wasRunning || hadCaptureThread) && audioClient_) {
+        if (const HRESULT status = audioClient_->Stop(); FAILED(status)) {
+            std::cerr << "[Host Audio] Failed to stop capture device: " << status << '\n';
+        }
     }
 }
 
 ```
 
-42. *host/src/capture/dxgi_capturer.cpp*
+43. *host/src/capture/dxgi_capturer.cpp*
 ```
 #include "capture/dxgi_capturer.h"
 #include <iostream>
@@ -5788,7 +5990,7 @@ void DXGICapturer::ProcessCursor(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
 
 ```
 
-43. *host/src/color_converter/d3d11_video_processor.cpp*
+44. *host/src/color_converter/d3d11_video_processor.cpp*
 ```
 #include "color_converter/d3d11_video_processor.h"
 #include <iostream>
@@ -6094,7 +6296,7 @@ bool D3D11VideoProcessorConverter::ConvertTo(ID3D11Texture2D* pInputTexture, ID3
 
 ```
 
-44. *host/src/encoder/nvenc_encoder.cpp*
+45. *host/src/encoder/nvenc_encoder.cpp*
 ```
 #include "encoder/nvenc_encoder.h"
 #include <algorithm>
@@ -6640,10 +6842,29 @@ EncodeResult NVENCEncoder::EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) 
 
 ```
 
-45. *host/src/input/windows_input_injector.cpp*
+46. *host/src/input/windows_input_injector.cpp*
 ```
 #include "input/windows_input_injector.h"
+#include <chrono>
+#include <iostream>
 #include <limits>
+
+namespace {
+
+bool SubmitInput(INPUT& input) {
+    SetLastError(ERROR_SUCCESS);
+    if (SendInput(1, &input, sizeof(input)) == 1) return true;
+    const DWORD error = GetLastError();
+    static thread_local auto nextReport = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= nextReport) {
+        std::cerr << "[Host Input] SendInput rejected the event. Win32 error: " << error << '\n';
+        nextReport = now + std::chrono::seconds(1);
+    }
+    return false;
+}
+
+}
 
 WindowsInputInjector::WindowsInputInjector() = default;
 
@@ -6661,7 +6882,7 @@ void WindowsInputInjector::InjectMouseRelative(int32_t deltaX, int32_t deltaY) {
     input.mi.dx = deltaX;
     input.mi.dy = deltaY;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(1, &input, sizeof(INPUT));
+    SubmitInput(input);
 }
 
 void WindowsInputInjector::InjectMouseAbsolute(uint16_t x, uint16_t y) {
@@ -6670,7 +6891,7 @@ void WindowsInputInjector::InjectMouseAbsolute(uint16_t x, uint16_t y) {
     input.mi.dx = static_cast<LONG>(x);
     input.mi.dy = static_cast<LONG>(y);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-    SendInput(1, &input, sizeof(INPUT));
+    SubmitInput(input);
 }
 
 void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
@@ -6699,13 +6920,9 @@ void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
         return;
     }
 
-    if (pressed) {
-        pressedMouseButtons_.insert(button);
-    } else {
-        pressedMouseButtons_.erase(button);
+    if (SubmitInput(input)) {
+        pressedMouseButtons_[button] = pressed;
     }
-
-    SendInput(1, &input, sizeof(INPUT));
 }
 
 void WindowsInputInjector::InjectMouseWheel(int32_t deltaX, int32_t deltaY) {
@@ -6719,18 +6936,20 @@ void WindowsInputInjector::InjectMouseWheel(int32_t deltaX, int32_t deltaY) {
         input.type = INPUT_MOUSE;
         input.mi.dwFlags = MOUSEEVENTF_WHEEL;
         input.mi.mouseData = static_cast<DWORD>(deltaY * WHEEL_DELTA);
-        SendInput(1, &input, sizeof(INPUT));
+        SubmitInput(input);
     }
     if (deltaX != 0) {
         INPUT input = {};
         input.type = INPUT_MOUSE;
         input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
         input.mi.mouseData = static_cast<DWORD>(deltaX * WHEEL_DELTA);
-        SendInput(1, &input, sizeof(INPUT));
+        SubmitInput(input);
     }
 }
 
 void WindowsInputInjector::InjectKeyboard(uint16_t vkCode, bool pressed) {
+    if (vkCode == 0 || vkCode >= pressedKeys_.size()) return;
+
     INPUT input = {};
     input.type = INPUT_KEYBOARD;
     input.ki.wVk = vkCode;
@@ -6745,54 +6964,27 @@ void WindowsInputInjector::InjectKeyboard(uint16_t vkCode, bool pressed) {
         input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
 
-    if (pressed) {
-        pressedKeys_.insert(vkCode);
-    } else {
-        pressedKeys_.erase(vkCode);
+    if (SubmitInput(input)) {
+        pressedKeys_[vkCode] = pressed;
     }
-
-    SendInput(1, &input, sizeof(INPUT));
 }
 
 void WindowsInputInjector::ReleaseAll() noexcept {
-    for (uint16_t vk : pressedKeys_) {
-        INPUT input = {};
-        input.type = INPUT_KEYBOARD;
-        input.ki.wVk = vk;
-        input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-        input.ki.dwFlags = KEYEVENTF_KEYUP;
-        if ((vk >= VK_PRIOR && vk <= VK_DOWN) ||
-            vk == VK_INSERT || vk == VK_DELETE ||
-            vk == VK_LWIN || vk == VK_RWIN ||
-            vk == VK_RMENU || vk == VK_RCONTROL ||
-            vk == VK_DIVIDE || vk == VK_NUMLOCK) {
-            input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        SendInput(1, &input, sizeof(INPUT));
+    for (std::size_t key = 0; key < pressedKeys_.size(); ++key) {
+        if (pressedKeys_[key]) InjectKeyboard(static_cast<uint16_t>(key), false);
     }
-    pressedKeys_.clear();
 
-    for (uint8_t btn : pressedMouseButtons_) {
-        INPUT input = {};
-        input.type = INPUT_MOUSE;
-        switch (btn) {
-        case 1: input.mi.dwFlags = MOUSEEVENTF_LEFTUP; break;
-        case 2: input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
-        case 3: input.mi.dwFlags = MOUSEEVENTF_RIGHTUP; break;
-        case 4: input.mi.dwFlags = MOUSEEVENTF_XUP; input.mi.mouseData = XBUTTON1; break;
-        case 5: input.mi.dwFlags = MOUSEEVENTF_XUP; input.mi.mouseData = XBUTTON2; break;
-        default: continue;
-        }
-        SendInput(1, &input, sizeof(INPUT));
+    for (std::size_t button = 0; button < pressedMouseButtons_.size(); ++button) {
+        if (pressedMouseButtons_[button]) InjectMouseButton(static_cast<uint8_t>(button), false);
     }
-    pressedMouseButtons_.clear();
 }
 
 ```
 
-46. *host/src/network/signaling_client.cpp*
+47. *host/src/network/signaling_client.cpp*
 ```
 #include "network/signaling_client.h"
+#include "rtc_send.h"
 #include "signaling_message.h"
 
 SignalingClient::SignalingClient(std::string url) : serverUrl_(std::move(url)) {
@@ -6809,9 +7001,9 @@ void SignalingClient::Connect() {
     auto callbacks = std::make_shared<SessionGate>();
     callbacks_.store(callbacks);
     ws_->onOpen(SessionGate::Guard(callbacks, [this]() {
-        ws_->send(MakeSignalingRegistration("host").dump());
+        const auto result = TrySendRtc(*ws_, MakeSignalingRegistration("host").dump(), "Register Host");
         if (onStateChange_) {
-            onStateChange_(true);
+            onStateChange_(result != RtcSendResult::Failed);
         }
     }));
 
@@ -6848,15 +7040,18 @@ void SignalingClient::Disconnect() noexcept {
 void SignalingClient::SendText(const std::string& message) {
     SessionGate::Operation operation(callbacks_.load());
     if (operation && ws_->isOpen()) {
-        ws_->send(message);
+        if (TrySendRtc(*ws_, message, "Send Host signaling message") == RtcSendResult::Failed && onStateChange_) {
+            onStateChange_(false);
+        }
     }
 }
 
 ```
 
-47. *host/src/network/webrtc_streamer.cpp*
+48. *host/src/network/webrtc_streamer.cpp*
 ```
 #include "network/webrtc_streamer.h"
+#include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
 #include <cstring>
@@ -6926,7 +7121,7 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
 void WebRTCStreamer::SetPeerConnected(bool connected) {
     std::lock_guard lock(inputMutex_);
     const bool wasConnected = peerConnected_.exchange(connected);
-    if (wasConnected && !connected && inputResetCallback_) {
+    if (wasConnected != connected && inputResetCallback_) {
         inputResetCallback_();
     }
 }
@@ -7300,8 +7495,8 @@ void WebRTCStreamer::RetransmitPackets(const NackMessage& nack) {
                 }
             }
         }
-        if (!packet.empty()) {
-            videoTrack_->send(std::move(packet));
+        if (!packet.empty() && TrySendRtc(*videoTrack_, std::move(packet), "Retransmit video packet") != RtcSendResult::Sent) {
+            return;
         }
     }
 }
@@ -7312,8 +7507,10 @@ void WebRTCStreamer::SendAudioFrame(const uint8_t* data, size_t size) {
 
     try {
         rtc::binary frame(reinterpret_cast<const std::byte*>(data), reinterpret_cast<const std::byte*>(data + size));
-        audioChannel_->send(std::move(frame));
-    } catch (...) {}
+        TrySendRtc(*audioChannel_, std::move(frame), "Send audio");
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate audio message", error);
+    }
 }
 
 void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint8_t* data) {
@@ -7326,8 +7523,10 @@ void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint
         rtc::binary payload(header.size() + shape.dataSize);
         std::memcpy(payload.data(), header.data(), header.size());
         std::memcpy(payload.data() + header.size(), data, shape.dataSize);
-        cursorChannel_->send(std::move(payload));
-    } catch (...) {}
+        TrySendRtc(*cursorChannel_, std::move(payload), "Send cursor shape");
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate cursor shape message", error);
+    }
 }
 
 void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
@@ -7336,13 +7535,15 @@ void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
 
     try {
         const auto bytes = WriteProtocolMessage(pos);
-        cursorChannel_->send(rtc::binary(bytes.begin(), bytes.end()));
-    } catch (...) {}
+        TrySendRtc(*cursorChannel_, rtc::binary(bytes.begin(), bytes.end()), "Send cursor position");
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate cursor position message", error);
+    }
 }
 
 ```
 
-48. *signaling/main.py*
+49. *signaling/main.py*
 ```
 import asyncio
 import json
@@ -7476,12 +7677,12 @@ if __name__ == "__main__":
 
 ```
 
-49. *signaling/requirements.txt*
+50. *signaling/requirements.txt*
 ```
 websockets>=12.0
 ```
 
-50. *signaling/config/server.json*
+51. *signaling/config/server.json*
 ```
 {
     "host": "0.0.0.0",
@@ -7491,7 +7692,7 @@ websockets>=12.0
 
 ```
 
-51. *third_party/nvenc/include/nvEncodeAPI.h*
+52. *third_party/nvenc/include/nvEncodeAPI.h*
 ```
 [Содержимое файла пропущено по условию]
 ```

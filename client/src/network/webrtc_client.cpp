@@ -1,4 +1,5 @@
 #include "network/webrtc_client.h"
+#include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
 #include <iostream>
@@ -154,7 +155,7 @@ void WebRTCClient::CheckAndSendFeedback() {
             msg.frameJitterMs = 0;
 
             const auto bytes = WriteProtocolMessage(msg);
-            control->send(rtc::binary(bytes.begin(), bytes.end()));
+            TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send network feedback");
         }
 
         periodReceivedPackets_ = 0;
@@ -544,11 +545,15 @@ void WebRTCClient::SendInputData(const uint8_t* data, size_t size) {
     SessionGate::Operation operation(session_.load());
     if (!operation || !data || size == 0) return;
     if (auto input = inputChannel_.load(); input && input->isOpen()) {
-        rtc::binary payload(
-            reinterpret_cast<const std::byte*>(data),
-            reinterpret_cast<const std::byte*>(data + size)
-        );
-        input->send(std::move(payload));
+        try {
+            rtc::binary payload(
+                reinterpret_cast<const std::byte*>(data),
+                reinterpret_cast<const std::byte*>(data + size)
+            );
+            TrySendRtc(*input, std::move(payload), "Send input");
+        } catch (const std::exception& error) {
+            ReportRtcSendFailure("Allocate input message", error);
+        }
     }
 }
 
@@ -562,11 +567,12 @@ void WebRTCClient::ApplyClientConfig(const ClientConfigMessage& config) {
 
     if (auto control = controlChannel_.load(); control && control->isOpen()) {
         const auto bytes = WriteProtocolMessage(config);
-        control->send(rtc::binary(bytes.begin(), bytes.end()));
-        std::cout << "[WebRTC Client] Sent ClientConfig: "
-                  << config.width << "x" << config.height
-                  << " @" << config.refreshRate << "Hz, Max Bitrate: "
-                  << config.maxBitrateKbps << " kbps" << std::endl;
+        if (TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send client configuration") == RtcSendResult::Sent) {
+            std::cout << "[WebRTC Client] Sent ClientConfig: "
+                      << config.width << "x" << config.height
+                      << " @" << config.refreshRate << "Hz, Max Bitrate: "
+                      << config.maxBitrateKbps << " kbps" << std::endl;
+        }
     }
 }
 
@@ -578,7 +584,7 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     msg.firstSeq = firstSeq;
     msg.count = (std::min)(count, ProtocolLimits::NACK_PACKETS);
     const auto bytes = WriteProtocolMessage(msg);
-    control->send(rtc::binary(bytes.begin(), bytes.end()));
+    TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK");
 }
 
 void WebRTCClient::NotifyFrameDropped() {
@@ -595,6 +601,6 @@ void WebRTCClient::RequestIDR() {
         ControlCommandMessage msg;
         msg.command = ControlCommandType::RequestIDR;
         const auto bytes = WriteProtocolMessage(msg);
-        control->send(rtc::binary(bytes.begin(), bytes.end()));
+        TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR");
     }
 }

@@ -1,4 +1,5 @@
 #include "network/webrtc_streamer.h"
+#include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
 #include <cstring>
@@ -68,7 +69,7 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
 void WebRTCStreamer::SetPeerConnected(bool connected) {
     std::lock_guard lock(inputMutex_);
     const bool wasConnected = peerConnected_.exchange(connected);
-    if (wasConnected && !connected && inputResetCallback_) {
+    if (wasConnected != connected && inputResetCallback_) {
         inputResetCallback_();
     }
 }
@@ -442,8 +443,8 @@ void WebRTCStreamer::RetransmitPackets(const NackMessage& nack) {
                 }
             }
         }
-        if (!packet.empty()) {
-            videoTrack_->send(std::move(packet));
+        if (!packet.empty() && TrySendRtc(*videoTrack_, std::move(packet), "Retransmit video packet") != RtcSendResult::Sent) {
+            return;
         }
     }
 }
@@ -454,8 +455,10 @@ void WebRTCStreamer::SendAudioFrame(const uint8_t* data, size_t size) {
 
     try {
         rtc::binary frame(reinterpret_cast<const std::byte*>(data), reinterpret_cast<const std::byte*>(data + size));
-        audioChannel_->send(std::move(frame));
-    } catch (...) {}
+        TrySendRtc(*audioChannel_, std::move(frame), "Send audio");
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate audio message", error);
+    }
 }
 
 void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint8_t* data) {
@@ -468,8 +471,10 @@ void WebRTCStreamer::SendCursorShape(const CursorShapeMessage& shape, const uint
         rtc::binary payload(header.size() + shape.dataSize);
         std::memcpy(payload.data(), header.data(), header.size());
         std::memcpy(payload.data() + header.size(), data, shape.dataSize);
-        cursorChannel_->send(std::move(payload));
-    } catch (...) {}
+        TrySendRtc(*cursorChannel_, std::move(payload), "Send cursor shape");
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate cursor shape message", error);
+    }
 }
 
 void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
@@ -478,6 +483,8 @@ void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
 
     try {
         const auto bytes = WriteProtocolMessage(pos);
-        cursorChannel_->send(rtc::binary(bytes.begin(), bytes.end()));
-    } catch (...) {}
+        TrySendRtc(*cursorChannel_, rtc::binary(bytes.begin(), bytes.end()), "Send cursor position");
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate cursor position message", error);
+    }
 }

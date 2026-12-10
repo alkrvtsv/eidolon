@@ -1,4 +1,5 @@
 #include "network/signaling_client.h"
+#include "rtc_send.h"
 #include "signaling_message.h"
 
 SignalingClient::SignalingClient(std::string url) : serverUrl_(std::move(url)) {
@@ -15,9 +16,9 @@ void SignalingClient::Connect() {
     auto callbacks = std::make_shared<SessionGate>();
     callbacks_.store(callbacks);
     ws_->onOpen(SessionGate::Guard(callbacks, [this]() {
-        ws_->send(MakeSignalingRegistration("host").dump());
+        const auto result = TrySendRtc(*ws_, MakeSignalingRegistration("host").dump(), "Register Host");
         if (onStateChange_) {
-            onStateChange_(true);
+            onStateChange_(result != RtcSendResult::Failed);
         }
     }));
 
@@ -54,6 +55,8 @@ void SignalingClient::Disconnect() noexcept {
 void SignalingClient::SendText(const std::string& message) {
     SessionGate::Operation operation(callbacks_.load());
     if (operation && ws_->isOpen()) {
-        ws_->send(message);
+        if (TrySendRtc(*ws_, message, "Send Host signaling message") == RtcSendResult::Failed && onStateChange_) {
+            onStateChange_(false);
+        }
     }
 }

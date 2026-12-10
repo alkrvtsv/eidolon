@@ -1,4 +1,5 @@
 #include "audio/sdl_opus_player.h"
+#include <chrono>
 #include <iostream>
 
 SDLOpusPlayer::SDLOpusPlayer() = default;
@@ -98,5 +99,13 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
     }
 
     uint32_t bytesToWrite = static_cast<uint32_t>(samplesDecoded * kChannels * sizeof(float));
-    return SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0;
+    if (SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0) return true;
+
+    static thread_local auto nextReport = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= nextReport) {
+        std::cerr << "[Client SDL] Failed to queue audio: " << SDL_GetError() << '\n';
+        nextReport = now + std::chrono::seconds(1);
+    }
+    return false;
 }

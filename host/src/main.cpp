@@ -354,10 +354,7 @@ int main() {
             }
             if (status == CaptureStatus::Error) return -1;
             if (status == CaptureStatus::Timeout) {
-                INPUT in = {};
-                in.type = INPUT_MOUSE;
-                in.mi.dwFlags = MOUSEEVENTF_MOVE;
-                SendInput(1, &in, sizeof(INPUT));
+                inputInjector.InjectMouseRelative(0, 0);
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }
