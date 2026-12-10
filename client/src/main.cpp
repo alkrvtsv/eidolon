@@ -191,9 +191,12 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint64_t> lastNetFrameReceiveMs{0};
     std::atomic<uint64_t> lastDecoderOutputMs{0};
     std::atomic<uint64_t> lastRenderOutputMs{0};
+    std::atomic<bool> renderFailed{false};
+    uint32_t presentedFrames = 0;
 
     std::chrono::high_resolution_clock::time_point decodeStartTime;
     decoder.SetFrameCallback([&](const DecodedFrame& frame) {
+        if (renderFailed.load(std::memory_order_relaxed)) return;
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
@@ -204,9 +207,19 @@ int main(int argc, char* argv[]) try {
         metrics.hostHeight = frame.height;
 
         auto t0 = std::chrono::high_resolution_clock::now();
-        renderer.RenderFrame(frame, metrics);
+        const HRESULT status = renderer.RenderFrame(frame, metrics);
         auto t1 = std::chrono::high_resolution_clock::now();
         metrics.renderTimeMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
+        if (FAILED(status)) {
+            renderFailed.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (status != S_OK) return;
+
+        ++presentedFrames;
+        clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
+        lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
 
         if (isLogging.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(logMutex);
@@ -285,7 +298,6 @@ int main(int argc, char* argv[]) try {
         MMCSSScopedTask mmcss(L"Games");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
-        uint32_t frameCount = 0;
         auto lastFpsTime = std::chrono::steady_clock::now();
         uint64_t decoderGeneration = 0;
         auto applyPendingReset = [&]() {
@@ -296,12 +308,15 @@ int main(int argc, char* argv[]) try {
             }
         };
 
-        while (renderRunning.load(std::memory_order_relaxed)) {
+        while (renderRunning.load(std::memory_order_relaxed) && !renderFailed.load(std::memory_order_relaxed)) {
             applyPendingReset();
             if (pendingResize.exchange(false)) {
                 uint32_t w = targetWidth.load();
                 uint32_t h = targetHeight.load();
-                renderer.Resize(w, h);
+                if (!renderer.Resize(w, h)) {
+                    renderFailed.store(true, std::memory_order_relaxed);
+                    break;
+                }
                 metrics.clientWidth = w;
                 metrics.clientHeight = h;
             }
@@ -350,7 +365,12 @@ int main(int argc, char* argv[]) try {
             }
 
             auto w0 = std::chrono::high_resolution_clock::now();
-            renderer.WaitForFrameLatency(50);
+            const HRESULT waitStatus = renderer.WaitForFrameLatency(50);
+            if (FAILED(waitStatus)) {
+                std::cerr << "[Client D3D11] Frame latency wait failed: " << waitStatus << '\n';
+                renderFailed.store(true, std::memory_order_relaxed);
+                break;
+            }
             if (!renderRunning.load(std::memory_order_relaxed)) {
                 break;
             }
@@ -370,10 +390,6 @@ int main(int argc, char* argv[]) try {
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
             decoder.Decode(pkt.data, true);
-            frameCount++;
-            clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
-            lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
         } else {
             auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -394,8 +410,8 @@ int main(int argc, char* argv[]) try {
             auto now = std::chrono::steady_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFpsTime).count();
             if (elapsed >= 1000) {
-                metrics.fps = (frameCount * 1000.0f) / static_cast<float>(elapsed);
-                frameCount = 0;
+                metrics.fps = (presentedFrames * 1000.0f) / static_cast<float>(elapsed);
+                presentedFrames = 0;
                 lastFpsTime = now;
             }
         }
@@ -484,8 +500,8 @@ int main(int argc, char* argv[]) try {
     bool running = true;
     SDL_Event event;
 
-    while (running) {
-        while (SDL_PollEvent(&event)) {
+    while (running && !renderFailed.load(std::memory_order_relaxed)) {
+        while (!renderFailed.load(std::memory_order_relaxed) && SDL_PollEvent(&event)) {
             if (event.type == cursorShapeEventId) {
                 std::unique_ptr<CursorShapeEventData> eventData(static_cast<CursorShapeEventData*>(event.user.data1));
                 if (eventData) {
@@ -531,9 +547,13 @@ int main(int argc, char* argv[]) try {
                 audioPlayer.TryOpenDevice();
             } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_RESIZED) {
                 RECT curRect = {};
-                GetClientRect(hwnd, &curRect);
-                uint32_t w = static_cast<uint32_t>(curRect.right - curRect.left);
-                uint32_t h = static_cast<uint32_t>(curRect.bottom - curRect.top);
+                if (!GetClientRect(hwnd, &curRect)) {
+                    std::cerr << "[Client ERROR] GetClientRect failed during resize: " << GetLastError() << '\n';
+                    continue;
+                }
+                if (curRect.right <= curRect.left || curRect.bottom <= curRect.top) continue;
+                const auto w = static_cast<uint32_t>(curRect.right - curRect.left);
+                const auto h = static_cast<uint32_t>(curRect.bottom - curRect.top);
                 inputHandler.SetWindowSize(w, h);
                 targetWidth.store(w);
                 targetHeight.store(h);
@@ -546,7 +566,7 @@ int main(int argc, char* argv[]) try {
         SDL_Delay(1);
     }
 
-    return 0;
+    return renderFailed.load(std::memory_order_relaxed) ? -1 : 0;
 } catch (const std::exception& error) {
     std::cerr << "[Client FATAL] " << error.what() << std::endl;
     return -1;

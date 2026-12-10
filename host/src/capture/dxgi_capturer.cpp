@@ -1,6 +1,18 @@
 #include "capture/dxgi_capturer.h"
 #include <iostream>
 
+namespace {
+
+CaptureStatus CaptureFailure(const char* operation, HRESULT hr) {
+    std::cerr << "[Host DXGI] " << operation << " failed: " << hr << '\n';
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_SESSION_DISCONNECTED) {
+        return CaptureStatus::AccessLost;
+    }
+    return CaptureStatus::Error;
+}
+
+}
+
 DXGICapturer::DXGICapturer() {
     shapeBuffer_.resize(64 * 64 * 4);
     convertedShapeBuffer_.resize(64 * 64 * 4);
@@ -10,7 +22,7 @@ DXGICapturer::~DXGICapturer() noexcept {
     Shutdown();
 }
 
-bool DXGICapturer::Initialize() {
+HRESULT DXGICapturer::Initialize() {
     Shutdown();
 
     D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
@@ -23,30 +35,35 @@ bool DXGICapturer::Initialize() {
         D3D11_SDK_VERSION, &device_, &featureLevel, &context_
     );
 
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIDevice> dxgiDevice;
     hr = device_.As(&dxgiDevice);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIAdapter> dxgiAdapter;
     hr = dxgiDevice->GetAdapter(&dxgiAdapter);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIOutput> dxgiOutput;
-    if (FAILED(dxgiAdapter->EnumOutputs(0, &dxgiOutput))) return false;
+    hr = dxgiAdapter->EnumOutputs(0, &dxgiOutput);
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIOutput1> dxgiOutput1;
     hr = dxgiOutput.As(&dxgiOutput1);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
-    DXGI_OUTPUT_DESC outDesc;
-    dxgiOutput->GetDesc(&outDesc);
+    DXGI_OUTPUT_DESC outDesc = {};
+    hr = dxgiOutput->GetDesc(&outDesc);
+    if (FAILED(hr)) return hr;
+    if (outDesc.DesktopCoordinates.right <= outDesc.DesktopCoordinates.left ||
+        outDesc.DesktopCoordinates.bottom <= outDesc.DesktopCoordinates.top) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     width_ = outDesc.DesktopCoordinates.right - outDesc.DesktopCoordinates.left;
     height_ = outDesc.DesktopCoordinates.bottom - outDesc.DesktopCoordinates.top;
 
-    hr = dxgiOutput1->DuplicateOutput(device_.Get(), &duplication_);
-    return SUCCEEDED(hr);
+    return dxgiOutput1->DuplicateOutput(device_.Get(), &duplication_);
 }
 
 void DXGICapturer::Shutdown() noexcept {
@@ -54,6 +71,8 @@ void DXGICapturer::Shutdown() noexcept {
     duplication_.Reset();
     context_.Reset();
     device_.Reset();
+    width_ = 0;
+    height_ = 0;
 }
 
 void DXGICapturer::ResendCursorState() {
@@ -66,9 +85,13 @@ void DXGICapturer::ResendCursorState() {
 }
 
 CaptureStatus DXGICapturer::AcquireFrame(ID3D11Texture2D** outTexture, uint32_t timeoutMs) {
-    if (!duplication_ || !outTexture) return CaptureStatus::AccessLost;
+    if (!outTexture) return CaptureFailure("AcquireFrame", E_POINTER);
+    *outTexture = nullptr;
+    if (!duplication_) return CaptureFailure("AcquireFrame", E_UNEXPECTED);
 
-    ReleaseFrame();
+    if (const auto status = ReleaseFrame(); status != CaptureStatus::Success) {
+        return status;
+    }
 
     DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
     ComPtr<IDXGIResource> desktopResource;
@@ -81,14 +104,15 @@ CaptureStatus DXGICapturer::AcquireFrame(ID3D11Texture2D** outTexture, uint32_t 
     }
 
     if (FAILED(hr)) {
-        return CaptureStatus::AccessLost;
+        return CaptureFailure("AcquireNextFrame", hr);
     }
 
     frameAcquired_ = true;
-    hr = desktopResource.As(&currentFrameTexture_);
+    hr = desktopResource ? desktopResource.As(&currentFrameTexture_) : E_UNEXPECTED;
     if (FAILED(hr)) {
-        ReleaseFrame();
-        return CaptureStatus::AccessLost;
+        const auto textureStatus = CaptureFailure("Query desktop frame texture", hr);
+        const auto status = ReleaseFrame();
+        return status == CaptureStatus::Success ? textureStatus : status;
     }
 
     ProcessCursor(frameInfo);
@@ -98,12 +122,14 @@ CaptureStatus DXGICapturer::AcquireFrame(ID3D11Texture2D** outTexture, uint32_t 
     return CaptureStatus::Success;
 }
 
-void DXGICapturer::ReleaseFrame() {
-    if (frameAcquired_ && duplication_) {
-        currentFrameTexture_.Reset();
-        duplication_->ReleaseFrame();
-        frameAcquired_ = false;
+CaptureStatus DXGICapturer::ReleaseFrame() noexcept {
+    if (!frameAcquired_) {
+        return CaptureStatus::Success;
     }
+    frameAcquired_ = false;
+    currentFrameTexture_.Reset();
+    const HRESULT hr = duplication_ ? duplication_->ReleaseFrame() : E_UNEXPECTED;
+    return FAILED(hr) ? CaptureFailure("ReleaseFrame", hr) : CaptureStatus::Success;
 }
 
 void DXGICapturer::ProcessCursor(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {

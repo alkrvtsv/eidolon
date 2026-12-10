@@ -1,4 +1,6 @@
 #include "encoder/nvenc_encoder.h"
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <cstring>
 #include <utility>
@@ -15,7 +17,7 @@ bool CheckNvencStatus(const char* operation, NVENCSTATUS status) {
 
 }
 
-NVENCEncoder::NVENCEncoder() = default;
+NVENCEncoder::NVENCEncoder(const std::atomic<bool>& stopRequested) : stopRequested_(stopRequested) {}
 
 NVENCEncoder::~NVENCEncoder() noexcept {
     Shutdown();
@@ -47,20 +49,52 @@ bool NVENCEncoder::InitializeGpuSync() {
     return true;
 }
 
-bool NVENCEncoder::WaitForGpuCompletion() {
+HRESULT NVENCEncoder::WaitForGpuCompletion() {
+    constexpr auto WAIT_SLICE = std::chrono::milliseconds(50);
+    constexpr auto FENCE_TIMEOUT = std::chrono::seconds(2);
+    constexpr HRESULT CANCELLED = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    if (stopRequested_.load(std::memory_order_relaxed)) {
+        return CANCELLED;
+    }
     if (!context4_ || !gpuFence_ || !fenceEvent_) {
-        return false;
+        return E_UNEXPECTED;
     }
-    ++fenceValue_;
-    context4_->Signal(gpuFence_.Get(), fenceValue_);
-    if (FAILED(gpuFence_->SetEventOnCompletion(fenceValue_, fenceEvent_))) {
-        return false;
+    const auto value = ++fenceValue_;
+    HRESULT hr = context4_->Signal(gpuFence_.Get(), value);
+    if (FAILED(hr)) {
+        std::cerr << "[NVENC ERROR] D3D11 Signal failed: " << hr << '\n';
+        return hr;
     }
-    WaitForSingleObject(fenceEvent_, INFINITE);
-    if (device_->GetDeviceRemovedReason() != S_OK) {
-        return false;
+    hr = gpuFence_->SetEventOnCompletion(value, fenceEvent_);
+    if (FAILED(hr)) {
+        std::cerr << "[NVENC ERROR] SetEventOnCompletion failed: " << hr << '\n';
+        return hr;
     }
-    return true;
+
+    const auto deadline = std::chrono::steady_clock::now() + FENCE_TIMEOUT;
+    while (!stopRequested_.load(std::memory_order_relaxed)) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) {
+            std::cerr << "[NVENC ERROR] GPU fence timed out\n";
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+
+        const DWORD wait = WaitForSingleObject(fenceEvent_, static_cast<DWORD>((std::min)(remaining, WAIT_SLICE).count()));
+        if (stopRequested_.load(std::memory_order_relaxed)) {
+            return CANCELLED;
+        }
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT) {
+            const auto error = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+            std::cerr << "[NVENC ERROR] GPU fence wait failed: " << error << '\n';
+            return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+        }
+        hr = device_->GetDeviceRemovedReason();
+        if (FAILED(hr) || wait == WAIT_OBJECT_0) {
+            return hr;
+        }
+    }
+    return CANCELLED;
 }
 
 bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config) {
@@ -281,14 +315,14 @@ void NVENCEncoder::Shutdown() noexcept {
         nvencModule_ = nullptr;
     }
 
-    if (fenceEvent_) {
-        CloseHandle(fenceEvent_);
-        fenceEvent_ = nullptr;
-    }
     gpuFence_.Reset();
     context4_.Reset();
     context_.Reset();
     device_.Reset();
+    if (fenceEvent_) {
+        CloseHandle(fenceEvent_);
+        fenceEvent_ = nullptr;
+    }
     fenceValue_ = 0;
     lastValidSlot_ = -1;
     currentSlot_ = 0;
@@ -382,10 +416,18 @@ EncodeResult NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
         return {EncodeStatus::Fatal};
     }
 
+    if (stopRequested_.load(std::memory_order_relaxed)) {
+        return {EncodeStatus::Stopped};
+    }
     DrainPendingCommands();
 
-    if (!WaitForGpuCompletion()) {
-        std::cerr << "[NVENC ERROR] GPU input synchronization failed\n";
+    const HRESULT fenceStatus = WaitForGpuCompletion();
+    if (fenceStatus == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        failed_ = true;
+        return {EncodeStatus::Stopped};
+    }
+    if (FAILED(fenceStatus)) {
+        std::cerr << "[NVENC ERROR] GPU input synchronization failed: " << fenceStatus << '\n';
         failed_ = true;
         return {EncodeStatus::Fatal};
     }

@@ -102,10 +102,10 @@ public:
 
     bool Initialize(HWND hwnd, uint32_t width, uint32_t height);
     void Shutdown() noexcept;
-    void Resize(uint32_t width, uint32_t height);
+    bool Resize(uint32_t width, uint32_t height);
 
-    bool WaitForFrameLatency(DWORD timeoutMs = 100);
-    void RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics);
+    HRESULT WaitForFrameLatency(DWORD timeoutMs = 100);
+    HRESULT RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics);
     void ToggleHUD() { hud_.Toggle(); }
     std::wstring GetHUDText() const { return hud_.GetFormattedText(); }
 
@@ -117,6 +117,9 @@ private:
     bool CreateRenderTarget();
     void CleanupRenderTarget();
     bool CreateVideoProcessor();
+    HRESULT Present();
+    bool CheckResult(const char* operation, HRESULT result) const;
+    void RefreshHudResources();
 
     HWND hwnd_{nullptr};
     uint32_t windowWidth_{1920};
@@ -140,4 +143,5 @@ private:
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> cachedInputViews_;
 
     PerformanceHUD hud_;
+    bool hudReady_{false};
 };

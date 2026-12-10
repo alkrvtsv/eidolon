@@ -308,7 +308,10 @@ void PerformanceHUD::Render(const PerformanceMetrics& metrics) {
         gridBrush_.Get()
     );
 
-    d2dRenderTarget_->EndDraw();
+    if (const HRESULT status = d2dRenderTarget_->EndDraw(); FAILED(status)) {
+        std::cerr << "[Client HUD] EndDraw failed: " << status << '\n';
+        DiscardDeviceResources();
+    }
 }
 
 D3D11Renderer::D3D11Renderer() = default;
@@ -333,17 +336,20 @@ bool D3D11Renderer::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
         return false;
     }
 
-    hud_.Initialize(swapChain_.Get());
+    hudReady_ = hud_.Initialize(swapChain_.Get());
+    if (!hudReady_) {
+        std::cerr << "[Client HUD] Initialization failed\n";
+        hud_.Shutdown();
+    }
 
     float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     context_->ClearRenderTargetView(renderTargetView_.Get(), clearColor);
-    swapChain_->Present(0, 0);
-
-    return true;
+    return SUCCEEDED(Present());
 }
 
 void D3D11Renderer::Shutdown() noexcept {
     hud_.Shutdown();
+    hudReady_ = false;
     cachedInputViews_.clear();
     cachedInputTexture_ = nullptr;
     CleanupRenderTarget();
@@ -352,7 +358,10 @@ void D3D11Renderer::Shutdown() noexcept {
     videoProcessorEnum_.Reset();
     videoContext_.Reset();
     videoDevice_.Reset();
-    frameLatencyWaitableObject_ = nullptr;
+    if (frameLatencyWaitableObject_) {
+        CloseHandle(frameLatencyWaitableObject_);
+        frameLatencyWaitableObject_ = nullptr;
+    }
     swapChain_.Reset();
     context_.Reset();
     device_.Reset();
@@ -375,16 +384,16 @@ bool D3D11Renderer::CreateDeviceAndSwapChain(HWND hwnd) {
         &featureLevel,
         &context_
     );
-    if (FAILED(hr)) return false;
+    if (!CheckResult("D3D11CreateDevice", hr)) return false;
 
     ComPtr<IDXGIDevice1> dxgiDevice;
-    if (FAILED(device_.As(&dxgiDevice))) return false;
+    if (!CheckResult("Query IDXGIDevice1", device_.As(&dxgiDevice))) return false;
 
     ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgiDevice->GetAdapter(&adapter))) return false;
+    if (!CheckResult("GetAdapter", dxgiDevice->GetAdapter(&adapter))) return false;
 
     ComPtr<IDXGIFactory2> factory2;
-    if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory2)))) return false;
+    if (!CheckResult("Query DXGI factory", adapter->GetParent(IID_PPV_ARGS(&factory2)))) return false;
 
     DXGI_SWAP_CHAIN_DESC1 scd = {};
     scd.Width = windowWidth_;
@@ -409,31 +418,31 @@ bool D3D11Renderer::CreateDeviceAndSwapChain(HWND hwnd) {
         nullptr,
         &swapChain1
     );
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateSwapChainForHwnd", hr)) return false;
 
-    factory2->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    CheckResult("MakeWindowAssociation", factory2->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
 
     ComPtr<IDXGISwapChain2> swapChain2;
-    if (SUCCEEDED(swapChain1.As(&swapChain2))) {
-        swapChain2->SetMaximumFrameLatency(1);
-        frameLatencyWaitableObject_ = swapChain2->GetFrameLatencyWaitableObject();
+    if (!CheckResult("Query IDXGISwapChain2", swapChain1.As(&swapChain2)) ||
+        !CheckResult("SetMaximumFrameLatency", swapChain2->SetMaximumFrameLatency(1))) {
+        return false;
+    }
+    frameLatencyWaitableObject_ = swapChain2->GetFrameLatencyWaitableObject();
+    if (!frameLatencyWaitableObject_) {
+        std::cerr << "[Client D3D11] GetFrameLatencyWaitableObject returned no handle\n";
+        return false;
     }
 
-    hr = swapChain1.As(&swapChain_);
-    if (FAILED(hr)) return false;
-
-    device_.As(&videoDevice_);
-    context_.As(&videoContext_);
-    return true;
+    return CheckResult("Query swap chain", swapChain1.As(&swapChain_)) &&
+           CheckResult("Query video device", device_.As(&videoDevice_)) &&
+           CheckResult("Query video context", context_.As(&videoContext_));
 }
 
 bool D3D11Renderer::CreateVideoProcessor() {
-    if (!videoDevice_) return false;
-
-    videoProcessor_.Reset();
-    videoProcessorEnum_.Reset();
     cachedInputViews_.clear();
     cachedInputTexture_ = nullptr;
+    videoProcessor_.Reset();
+    videoProcessorEnum_.Reset();
 
     uint32_t inW = (videoWidth_ > 0) ? videoWidth_ : windowWidth_;
     uint32_t inH = (videoHeight_ > 0) ? videoHeight_ : windowHeight_;
@@ -447,10 +456,10 @@ bool D3D11Renderer::CreateVideoProcessor() {
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&desc, &videoProcessorEnum_);
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateVideoProcessorEnumerator", hr)) return false;
 
     hr = videoDevice_->CreateVideoProcessor(videoProcessorEnum_.Get(), 0, &videoProcessor_);
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateVideoProcessor", hr)) return false;
 
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE inColorSpace = {};
     inColorSpace.Usage = 0;
@@ -472,18 +481,15 @@ bool D3D11Renderer::CreateVideoProcessor() {
 bool D3D11Renderer::CreateRenderTarget() {
     ComPtr<ID3D11Texture2D> backBuffer;
     HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-    if (FAILED(hr)) return false;
+    if (!CheckResult("Get swap chain back buffer", hr)) return false;
 
     hr = device_->CreateRenderTargetView(backBuffer.Get(), nullptr, &renderTargetView_);
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateRenderTargetView", hr)) return false;
 
-    if (videoDevice_ && videoProcessorEnum_) {
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
-        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), videoProcessorEnum_.Get(), &ovd, &outputView_);
-    }
-
-    return SUCCEEDED(hr);
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), videoProcessorEnum_.Get(), &ovd, &outputView_);
+    return CheckResult("CreateVideoProcessorOutputView", hr);
 }
 
 void D3D11Renderer::CleanupRenderTarget() {
@@ -491,91 +497,106 @@ void D3D11Renderer::CleanupRenderTarget() {
     renderTargetView_.Reset();
 }
 
-void D3D11Renderer::Resize(uint32_t width, uint32_t height) {
-    if (width == 0 || height == 0 || (width == windowWidth_ && height == windowHeight_)) return;
+bool D3D11Renderer::Resize(uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || (width == windowWidth_ && height == windowHeight_)) return true;
+
+    hud_.DiscardDeviceResources();
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    CleanupRenderTarget();
+    const HRESULT status = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN,
+                                                      DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+    if (!CheckResult("ResizeBuffers", status)) return false;
 
     windowWidth_ = width;
     windowHeight_ = height;
-
-    hud_.DiscardDeviceResources();
-    CleanupRenderTarget();
-    videoProcessor_.Reset();
-    videoProcessorEnum_.Reset();
-    cachedInputViews_.clear();
-    cachedInputTexture_ = nullptr;
-
-    swapChain_->ResizeBuffers(3, windowWidth_, windowHeight_, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
-
-    CreateVideoProcessor();
-    CreateRenderTarget();
-    hud_.CreateDeviceResources();
+    if (!CreateVideoProcessor() || !CreateRenderTarget()) return false;
+    RefreshHudResources();
 
     float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     context_->ClearRenderTargetView(renderTargetView_.Get(), clearColor);
-    swapChain_->Present(0, 0);
+    return SUCCEEDED(Present());
 }
 
-bool D3D11Renderer::WaitForFrameLatency(DWORD timeoutMs) {
-    if (!frameLatencyWaitableObject_) return true;
-    DWORD res = WaitForSingleObjectEx(frameLatencyWaitableObject_, timeoutMs, TRUE);
-    return (res == WAIT_OBJECT_0);
+HRESULT D3D11Renderer::WaitForFrameLatency(DWORD timeoutMs) {
+    const DWORD wait = WaitForSingleObject(frameLatencyWaitableObject_, timeoutMs);
+    if (wait == WAIT_OBJECT_0) return S_OK;
+    const DWORD waitError = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+    const HRESULT removed = device_->GetDeviceRemovedReason();
+    if (FAILED(removed)) return removed;
+    if (wait == WAIT_TIMEOUT) return S_FALSE;
+    return HRESULT_FROM_WIN32(waitError ? waitError : ERROR_GEN_FAILURE);
 }
 
-void D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics) {
-    if (!frame.texture || !swapChain_) return;
+bool D3D11Renderer::CheckResult(const char* operation, HRESULT result) const {
+    if (SUCCEEDED(result)) return true;
+    std::cerr << "[Client D3D11] " << operation << " failed: " << result << '\n';
+    if (device_ && (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)) {
+        std::cerr << "[Client D3D11] Device removal reason: " << device_->GetDeviceRemovedReason() << '\n';
+    }
+    return false;
+}
 
-    if (frame.width > 0 && frame.height > 0 && (frame.width != videoWidth_ || frame.height != videoHeight_)) {
+HRESULT D3D11Renderer::Present() {
+    const HRESULT status = swapChain_->Present(0, 0);
+    CheckResult("Present", status);
+    return status;
+}
+
+void D3D11Renderer::RefreshHudResources() {
+    if (hudReady_ && !hud_.CreateDeviceResources()) {
+        std::cerr << "[Client HUD] Failed to recreate drawing resources\n";
+        hud_.DiscardDeviceResources();
+    }
+}
+
+HRESULT D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics) {
+    if (!frame.texture || frame.width == 0 || frame.height == 0) {
+        CheckResult("Validate decoded frame", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+
+    if (frame.width != videoWidth_ || frame.height != videoHeight_) {
         videoWidth_ = frame.width;
         videoHeight_ = frame.height;
         hud_.DiscardDeviceResources();
         CleanupRenderTarget();
-        CreateVideoProcessor();
-        CreateRenderTarget();
-        hud_.CreateDeviceResources();
+        if (!CreateVideoProcessor() || !CreateRenderTarget()) return E_FAIL;
+        RefreshHudResources();
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    if (videoContext_ && videoProcessor_ && outputView_ && videoProcessorEnum_) {
-        if (cachedInputTexture_ != frame.texture) {
-            cachedInputTexture_ = frame.texture;
-            D3D11_TEXTURE2D_DESC texDesc = {};
-            frame.texture->GetDesc(&texDesc);
-            cachedInputViews_.assign(texDesc.ArraySize, nullptr);
-        }
-
-        if (frame.subresourceIndex >= cachedInputViews_.size()) {
-            cachedInputViews_.resize(frame.subresourceIndex + 1);
-        }
-
-        if (!cachedInputViews_[frame.subresourceIndex]) {
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
-            ivd.FourCC = 0;
-            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-            ivd.Texture2D.ArraySlice = frame.subresourceIndex;
-            videoDevice_->CreateVideoProcessorInputView(
-                frame.texture,
-                videoProcessorEnum_.Get(),
-                &ivd,
-                &cachedInputViews_[frame.subresourceIndex]
-            );
-        }
-
-        ID3D11VideoProcessorInputView* inputView = cachedInputViews_[frame.subresourceIndex].Get();
-        if (inputView) {
-            D3D11_VIDEO_PROCESSOR_STREAM stream = {};
-            stream.Enable = TRUE;
-            stream.pInputSurface = inputView;
-
-            RECT srcRect = { 0, 0, static_cast<LONG>(frame.width), static_cast<LONG>(frame.height) };
-            RECT dstRect = { 0, 0, static_cast<LONG>(windowWidth_), static_cast<LONG>(windowHeight_) };
-
-            videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
-            videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
-
-            videoContext_->VideoProcessorBlt(videoProcessor_.Get(), outputView_.Get(), 0, 1, &stream);
-        }
+    if (cachedInputTexture_ != frame.texture) {
+        D3D11_TEXTURE2D_DESC texDesc = {};
+        frame.texture->GetDesc(&texDesc);
+        cachedInputViews_.assign(texDesc.ArraySize, nullptr);
+        cachedInputTexture_ = frame.texture;
     }
+
+    if (frame.subresourceIndex >= cachedInputViews_.size()) {
+        CheckResult("Validate decoder texture slice", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+
+    auto& inputView = cachedInputViews_[frame.subresourceIndex];
+    if (!inputView) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.ArraySlice = frame.subresourceIndex;
+        const HRESULT status = videoDevice_->CreateVideoProcessorInputView(
+            frame.texture, videoProcessorEnum_.Get(), &ivd, &inputView);
+        if (!CheckResult("CreateVideoProcessorInputView", status)) return status;
+    }
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+    stream.Enable = TRUE;
+    stream.pInputSurface = inputView.Get();
+    RECT srcRect = { 0, 0, static_cast<LONG>(frame.width), static_cast<LONG>(frame.height) };
+    RECT dstRect = { 0, 0, static_cast<LONG>(windowWidth_), static_cast<LONG>(windowHeight_) };
+    videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
+    videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
+    const HRESULT bltStatus = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), outputView_.Get(), 0, 1, &stream);
+    if (!CheckResult("VideoProcessorBlt", bltStatus)) return bltStatus;
 
     auto t1 = std::chrono::high_resolution_clock::now();
     metrics.bltTimeMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -583,7 +604,8 @@ void D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics& m
     hud_.Render(metrics);
 
     auto p0 = std::chrono::high_resolution_clock::now();
-    swapChain_->Present(0, 0);
+    const HRESULT presentStatus = Present();
     auto p1 = std::chrono::high_resolution_clock::now();
     metrics.presentTimeMs = std::chrono::duration<float, std::milli>(p1 - p0).count();
+    return presentStatus;
 }

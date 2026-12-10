@@ -8,12 +8,13 @@
 #include <wrl/client.h>
 #include <memory>
 #include <array>
+#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 
 class NVENCEncoder final : public IVideoEncoder {
 public:
-    NVENCEncoder();
+    explicit NVENCEncoder(const std::atomic<bool>& stopRequested);
     ~NVENCEncoder() noexcept override;
 
     bool Initialize(ID3D11Device* device, const EncoderConfig& config) override;
@@ -51,13 +52,14 @@ private:
     void DrainPendingCommands();
     void ApplyBitrateChange(uint32_t bitrateBps);
     bool InitializeGpuSync();
-    bool WaitForGpuCompletion();
+    HRESULT WaitForGpuCompletion();
 
     HMODULE nvencModule_{nullptr};
     std::unique_ptr<NV_ENCODE_API_FUNCTION_LIST> nvApi_;
     void* encoder_{nullptr};
     bool initialized_{false};
     bool failed_{false};
+    const std::atomic<bool>& stopRequested_;
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;

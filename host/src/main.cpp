@@ -91,8 +91,8 @@ int main() {
 
         std::cout << "[Host] Initializing DXGI Capturer..." << std::endl;
         DXGICapturer capturer;
-        if (!capturer.Initialize()) {
-            std::cerr << "[Host ERROR] Capturer failed!" << std::endl;
+        if (const HRESULT status = capturer.Initialize(); FAILED(status)) {
+            std::cerr << "[Host ERROR] DXGI capture initialization failed: " << status << '\n';
             return -1;
         }
         std::cout << "[Host] Capturer OK: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
@@ -118,7 +118,7 @@ int main() {
             ConfigureEncoderRates(encConfig, rates);
         };
 
-        NVENCEncoder encoder;
+        NVENCEncoder encoder(stopRequested);
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
             std::cerr << "[Host ERROR] NVENC Init failed!" << std::endl;
             return -1;
@@ -259,14 +259,17 @@ int main() {
             const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
             if (result.status == EncodeStatus::Fatal) {
                 std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
-                return false;
+                return result.status;
+            }
+            if (result.status == EncodeStatus::Stopped) {
+                return result.status;
             }
             if (result.status == EncodeStatus::Retry) {
                 forceIDR = true;
             } else if (result.isIdr && frameSubmitted) {
                 forceIDR = false;
             }
-            return true;
+            return result.status;
         };
 
         auto restartVideoPipeline = [&] {
@@ -280,6 +283,33 @@ int main() {
             }
             forceIDR = true;
             return true;
+        };
+
+        auto recoverDesktop = [&] {
+            std::cout << "[Host WARNING] Reinitializing desktop capture\n";
+            HRESULT lastFailure = S_OK;
+            while (!stopRequested.load(std::memory_order_relaxed)) {
+                const HRESULT status = capturer.Initialize();
+                if (SUCCEEDED(status)) {
+                    if (stopRequested.load(std::memory_order_relaxed)) return false;
+                    encConfig.width = capturer.GetWidth();
+                    encConfig.height = capturer.GetHeight();
+                    updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
+                    if (!restartVideoPipeline()) return false;
+                    std::cout << "[Host] Desktop restored: " << encConfig.width << "x" << encConfig.height << '\n';
+                    return true;
+                }
+                if (status != lastFailure) {
+                    std::cerr << "[Host DXGI] Capture reinitialization failed: " << status << '\n';
+                    lastFailure = status;
+                }
+                if (status != DXGI_ERROR_ACCESS_LOST && status != DXGI_ERROR_SESSION_DISCONNECTED &&
+                    status != DXGI_ERROR_UNSUPPORTED && status != DXGI_ERROR_NOT_FOUND && status != E_ACCESSDENIED) {
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            return false;
         };
 
         audioCapturer.SetEncodedAudioCallback([&](const uint8_t* data, size_t size) {
@@ -297,22 +327,33 @@ int main() {
         bool hasInitialFrame = false;
         std::cout << "[Host] Waiting for initial desktop frame..." << std::endl;
         while (!hasInitialFrame && !stopRequested.load(std::memory_order_relaxed)) {
-            ID3D11Texture2D* capturedTexture = nullptr;
-            CaptureStatus status = capturer.AcquireFrame(&capturedTexture, 50);
-            if (status == CaptureStatus::Success && capturedTexture) {
+            ComPtr<ID3D11Texture2D> capturedTexture;
+            CaptureStatus status = capturer.AcquireFrame(capturedTexture.GetAddressOf(), 50);
+            if (status == CaptureStatus::Success) {
                 ID3D11Texture2D* nextSlotTex = encoder.GetNextInputTexture();
-                const bool converted = nextSlotTex && converter.ConvertTo(capturedTexture, nextSlotTex);
-                capturedTexture->Release();
-                capturer.ReleaseFrame();
-                if (converted) {
+                const bool converted = nextSlotTex && converter.ConvertTo(capturedTexture.Get(), nextSlotTex);
+                capturedTexture.Reset();
+                status = capturer.ReleaseFrame();
+                if (status == CaptureStatus::Success) {
+                    if (!converted) {
+                        std::cerr << "[Host ERROR] First desktop frame conversion failed\n";
+                        return -1;
+                    }
                     const auto result = encoder.EncodeCurrentSlot(true);
+                    if (result.status == EncodeStatus::Stopped) return 0;
                     if (result.status == EncodeStatus::Fatal) {
                         std::cerr << "[Host ERROR] NVENC failed while encoding the first frame\n";
                         return -1;
                     }
                     hasInitialFrame = result.status == EncodeStatus::FrameReady;
+                    continue;
                 }
-            } else {
+            }
+            if (status == CaptureStatus::AccessLost && !recoverDesktop()) {
+                return stopRequested.load(std::memory_order_relaxed) ? 0 : -1;
+            }
+            if (status == CaptureStatus::Error) return -1;
+            if (status == CaptureStatus::Timeout) {
                 INPUT in = {};
                 in.type = INPUT_MOUSE;
                 in.mi.dwFlags = MOUSEEVENTF_MOVE;
@@ -379,64 +420,39 @@ int main() {
                 forceIDR = true;
             }
 
-            uint32_t acquireTimeoutMs = 2;
-
-            ID3D11Texture2D* capturedTexture = nullptr;
-            CaptureStatus status = capturer.AcquireFrame(&capturedTexture, acquireTimeoutMs);
-
-            if (status == CaptureStatus::AccessLost || status == CaptureStatus::Error) {
-                std::cout << "[Host WARNING] DXGI Access Lost -> Reinitializing pipeline..." << std::endl;
-                capturer.Shutdown();
-
-                while (!stopRequested.load(std::memory_order_relaxed) && !capturer.Initialize()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                }
-                if (stopRequested.load(std::memory_order_relaxed)) {
-                    break;
-                }
-
-                std::cout << "[Host] Desktop restored: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
-                encConfig.width = capturer.GetWidth();
-                encConfig.height = capturer.GetHeight();
-                updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
-                if (!restartVideoPipeline()) {
-                    return -1;
-                }
-                continue;
-            }
+            ComPtr<ID3D11Texture2D> capturedTexture;
+            CaptureStatus status = capturer.AcquireFrame(capturedTexture.GetAddressOf(), 2);
 
             auto now = std::chrono::steady_clock::now();
 
-            if (status == CaptureStatus::Success && capturedTexture) {
+            if (status == CaptureStatus::Success) {
                 capturedFramesCount.fetch_add(1, std::memory_order_relaxed);
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
-                if (elapsedSinceLast.count() < sessionMinIntervalUs) {
-                    capturedTexture->Release();
-                    capturer.ReleaseFrame();
-                    continue;
-                }
-
-                ID3D11Texture2D* nextSlotTex = encoder.GetNextInputTexture();
-                bool converted = false;
-                if (nextSlotTex) {
-                    converted = converter.ConvertTo(capturedTexture, nextSlotTex);
-                }
-
-                capturedTexture->Release();
-                capturer.ReleaseFrame();
-
-                if (converted) {
-                    if (!encodeVideoFrame(now, false)) {
+                const bool shouldEncode = elapsedSinceLast.count() >= sessionMinIntervalUs;
+                const bool converted = !shouldEncode || converter.ConvertTo(capturedTexture.Get(), encoder.GetNextInputTexture());
+                capturedTexture.Reset();
+                status = capturer.ReleaseFrame();
+                if (status == CaptureStatus::Success && shouldEncode) {
+                    if (!converted) {
+                        std::cerr << "[Host ERROR] Desktop frame conversion failed\n";
                         return -1;
                     }
+                    const auto result = encodeVideoFrame(now, false);
+                    if (result == EncodeStatus::Stopped) return 0;
+                    if (result == EncodeStatus::Fatal) return -1;
                     lastEncodeTime = now;
                 }
-            } else if (status == CaptureStatus::Timeout) {
+            }
+            if (status == CaptureStatus::AccessLost && !recoverDesktop()) {
+                return stopRequested.load(std::memory_order_relaxed) ? 0 : -1;
+            }
+            if (status == CaptureStatus::Error) return -1;
+            if (status == CaptureStatus::Timeout) {
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
                 if (elapsedSinceLast >= kKeepAliveInterval) {
-                    if (!encodeVideoFrame(now, true)) {
-                        return -1;
-                    }
+                    const auto result = encodeVideoFrame(now, true);
+                    if (result == EncodeStatus::Stopped) return 0;
+                    if (result == EncodeStatus::Fatal) return -1;
                     lastEncodeTime = now;
                 }
             }

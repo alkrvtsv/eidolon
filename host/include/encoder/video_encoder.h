@@ -21,6 +21,7 @@ struct EncoderConfig {
 enum class EncodeStatus {
     FrameReady,
     Retry,
+    Stopped,
     Fatal
 };
 

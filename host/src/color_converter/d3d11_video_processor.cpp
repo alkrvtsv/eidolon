@@ -1,4 +1,15 @@
 #include "color_converter/d3d11_video_processor.h"
+#include <iostream>
+
+namespace {
+
+bool CheckConversionResult(const char* operation, HRESULT result) {
+    if (SUCCEEDED(result)) return true;
+    std::cerr << "[Host D3D11] " << operation << " failed: " << result << '\n';
+    return false;
+}
+
+}
 
 D3D11VideoProcessorConverter::D3D11VideoProcessorConverter() = default;
 
@@ -73,23 +84,23 @@ bool D3D11VideoProcessorConverter::InitializeVideoPipeline() {
     contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
 
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&contentDesc, &videoProcessorEnumerator_);
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessorEnumerator", hr)) {
         return false;
     }
 
     UINT flags = 0;
     hr = videoProcessorEnumerator_->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &flags);
-    if (FAILED(hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+    if (!CheckConversionResult("Check BGRA input format", hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
         return false;
     }
 
     hr = videoProcessorEnumerator_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &flags);
-    if (FAILED(hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+    if (!CheckConversionResult("Check NV12 output format", hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
         return false;
     }
 
     hr = videoDevice_->CreateVideoProcessor(videoProcessorEnumerator_.Get(), 0, &videoProcessor_);
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessor", hr)) {
         return false;
     }
 
@@ -122,7 +133,7 @@ bool D3D11VideoProcessorConverter::CreateOutputResources() {
     texDesc.MiscFlags = 0;
 
     HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &outputTextureNV12_);
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("Create NV12 texture", hr)) {
         return false;
     }
 
@@ -137,7 +148,7 @@ bool D3D11VideoProcessorConverter::CreateOutputResources() {
         &outputView_
     );
 
-    return SUCCEEDED(hr);
+    return CheckConversionResult("CreateVideoProcessorOutputView", hr);
 }
 
 ID3D11VideoProcessorOutputView* D3D11VideoProcessorConverter::GetOrCreateOutputView(ID3D11Texture2D* texture) {
@@ -162,7 +173,7 @@ ID3D11VideoProcessorOutputView* D3D11VideoProcessorConverter::GetOrCreateOutputV
         &newView
     );
 
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessorOutputView", hr)) {
         return nullptr;
     }
 
@@ -195,7 +206,7 @@ ID3D11VideoProcessorInputView* D3D11VideoProcessorConverter::GetOrCreateInputVie
         &newView
     );
 
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessorInputView", hr)) {
         return nullptr;
     }
 
@@ -239,7 +250,7 @@ bool D3D11VideoProcessorConverter::Convert(ID3D11Texture2D* pInputTexture, ID3D1
         &streamData
     );
 
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("VideoProcessorBlt", hr)) {
         return false;
     }
 
@@ -286,5 +297,5 @@ bool D3D11VideoProcessorConverter::ConvertTo(ID3D11Texture2D* pInputTexture, ID3
         &streamData
     );
 
-    return SUCCEEDED(hr);
+    return CheckConversionResult("VideoProcessorBlt", hr);
 }

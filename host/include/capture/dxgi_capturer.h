@@ -22,11 +22,11 @@ public:
     DXGICapturer();
     ~DXGICapturer() noexcept;
 
-    bool Initialize();
+    HRESULT Initialize();
     void Shutdown() noexcept;
 
     CaptureStatus AcquireFrame(ID3D11Texture2D** outTexture, uint32_t timeoutMs = 16);
-    void ReleaseFrame();
+    CaptureStatus ReleaseFrame() noexcept;
 
     void ResendCursorState();
 

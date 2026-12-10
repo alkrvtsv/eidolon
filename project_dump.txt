@@ -684,10 +684,10 @@ public:
 
     bool Initialize(HWND hwnd, uint32_t width, uint32_t height);
     void Shutdown() noexcept;
-    void Resize(uint32_t width, uint32_t height);
+    bool Resize(uint32_t width, uint32_t height);
 
-    bool WaitForFrameLatency(DWORD timeoutMs = 100);
-    void RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics);
+    HRESULT WaitForFrameLatency(DWORD timeoutMs = 100);
+    HRESULT RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics);
     void ToggleHUD() { hud_.Toggle(); }
     std::wstring GetHUDText() const { return hud_.GetFormattedText(); }
 
@@ -699,6 +699,9 @@ private:
     bool CreateRenderTarget();
     void CleanupRenderTarget();
     bool CreateVideoProcessor();
+    HRESULT Present();
+    bool CheckResult(const char* operation, HRESULT result) const;
+    void RefreshHudResources();
 
     HWND hwnd_{nullptr};
     uint32_t windowWidth_{1920};
@@ -722,7 +725,9 @@ private:
     std::vector<ComPtr<ID3D11VideoProcessorInputView>> cachedInputViews_;
 
     PerformanceHUD hud_;
+    bool hudReady_{false};
 };
+
 ```
 
 13. *client/include/renderer/video_renderer.h*
@@ -947,9 +952,12 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint64_t> lastNetFrameReceiveMs{0};
     std::atomic<uint64_t> lastDecoderOutputMs{0};
     std::atomic<uint64_t> lastRenderOutputMs{0};
+    std::atomic<bool> renderFailed{false};
+    uint32_t presentedFrames = 0;
 
     std::chrono::high_resolution_clock::time_point decodeStartTime;
     decoder.SetFrameCallback([&](const DecodedFrame& frame) {
+        if (renderFailed.load(std::memory_order_relaxed)) return;
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
@@ -960,9 +968,19 @@ int main(int argc, char* argv[]) try {
         metrics.hostHeight = frame.height;
 
         auto t0 = std::chrono::high_resolution_clock::now();
-        renderer.RenderFrame(frame, metrics);
+        const HRESULT status = renderer.RenderFrame(frame, metrics);
         auto t1 = std::chrono::high_resolution_clock::now();
         metrics.renderTimeMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
+        if (FAILED(status)) {
+            renderFailed.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (status != S_OK) return;
+
+        ++presentedFrames;
+        clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
+        lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
 
         if (isLogging.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(logMutex);
@@ -1041,7 +1059,6 @@ int main(int argc, char* argv[]) try {
         MMCSSScopedTask mmcss(L"Games");
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
-        uint32_t frameCount = 0;
         auto lastFpsTime = std::chrono::steady_clock::now();
         uint64_t decoderGeneration = 0;
         auto applyPendingReset = [&]() {
@@ -1052,12 +1069,15 @@ int main(int argc, char* argv[]) try {
             }
         };
 
-        while (renderRunning.load(std::memory_order_relaxed)) {
+        while (renderRunning.load(std::memory_order_relaxed) && !renderFailed.load(std::memory_order_relaxed)) {
             applyPendingReset();
             if (pendingResize.exchange(false)) {
                 uint32_t w = targetWidth.load();
                 uint32_t h = targetHeight.load();
-                renderer.Resize(w, h);
+                if (!renderer.Resize(w, h)) {
+                    renderFailed.store(true, std::memory_order_relaxed);
+                    break;
+                }
                 metrics.clientWidth = w;
                 metrics.clientHeight = h;
             }
@@ -1106,7 +1126,12 @@ int main(int argc, char* argv[]) try {
             }
 
             auto w0 = std::chrono::high_resolution_clock::now();
-            renderer.WaitForFrameLatency(50);
+            const HRESULT waitStatus = renderer.WaitForFrameLatency(50);
+            if (FAILED(waitStatus)) {
+                std::cerr << "[Client D3D11] Frame latency wait failed: " << waitStatus << '\n';
+                renderFailed.store(true, std::memory_order_relaxed);
+                break;
+            }
             if (!renderRunning.load(std::memory_order_relaxed)) {
                 break;
             }
@@ -1126,10 +1151,6 @@ int main(int argc, char* argv[]) try {
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
             decoder.Decode(pkt.data, true);
-            frameCount++;
-            clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
-            lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
         } else {
             auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -1150,8 +1171,8 @@ int main(int argc, char* argv[]) try {
             auto now = std::chrono::steady_clock::now();
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFpsTime).count();
             if (elapsed >= 1000) {
-                metrics.fps = (frameCount * 1000.0f) / static_cast<float>(elapsed);
-                frameCount = 0;
+                metrics.fps = (presentedFrames * 1000.0f) / static_cast<float>(elapsed);
+                presentedFrames = 0;
                 lastFpsTime = now;
             }
         }
@@ -1240,8 +1261,8 @@ int main(int argc, char* argv[]) try {
     bool running = true;
     SDL_Event event;
 
-    while (running) {
-        while (SDL_PollEvent(&event)) {
+    while (running && !renderFailed.load(std::memory_order_relaxed)) {
+        while (!renderFailed.load(std::memory_order_relaxed) && SDL_PollEvent(&event)) {
             if (event.type == cursorShapeEventId) {
                 std::unique_ptr<CursorShapeEventData> eventData(static_cast<CursorShapeEventData*>(event.user.data1));
                 if (eventData) {
@@ -1287,9 +1308,13 @@ int main(int argc, char* argv[]) try {
                 audioPlayer.TryOpenDevice();
             } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_RESIZED) {
                 RECT curRect = {};
-                GetClientRect(hwnd, &curRect);
-                uint32_t w = static_cast<uint32_t>(curRect.right - curRect.left);
-                uint32_t h = static_cast<uint32_t>(curRect.bottom - curRect.top);
+                if (!GetClientRect(hwnd, &curRect)) {
+                    std::cerr << "[Client ERROR] GetClientRect failed during resize: " << GetLastError() << '\n';
+                    continue;
+                }
+                if (curRect.right <= curRect.left || curRect.bottom <= curRect.top) continue;
+                const auto w = static_cast<uint32_t>(curRect.right - curRect.left);
+                const auto h = static_cast<uint32_t>(curRect.bottom - curRect.top);
                 inputHandler.SetWindowSize(w, h);
                 targetWidth.store(w);
                 targetHeight.store(h);
@@ -1302,7 +1327,7 @@ int main(int argc, char* argv[]) try {
         SDL_Delay(1);
     }
 
-    return 0;
+    return renderFailed.load(std::memory_order_relaxed) ? -1 : 0;
 } catch (const std::exception& error) {
     std::cerr << "[Client FATAL] " << error.what() << std::endl;
     return -1;
@@ -2929,7 +2954,10 @@ void PerformanceHUD::Render(const PerformanceMetrics& metrics) {
         gridBrush_.Get()
     );
 
-    d2dRenderTarget_->EndDraw();
+    if (const HRESULT status = d2dRenderTarget_->EndDraw(); FAILED(status)) {
+        std::cerr << "[Client HUD] EndDraw failed: " << status << '\n';
+        DiscardDeviceResources();
+    }
 }
 
 D3D11Renderer::D3D11Renderer() = default;
@@ -2954,17 +2982,20 @@ bool D3D11Renderer::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
         return false;
     }
 
-    hud_.Initialize(swapChain_.Get());
+    hudReady_ = hud_.Initialize(swapChain_.Get());
+    if (!hudReady_) {
+        std::cerr << "[Client HUD] Initialization failed\n";
+        hud_.Shutdown();
+    }
 
     float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     context_->ClearRenderTargetView(renderTargetView_.Get(), clearColor);
-    swapChain_->Present(0, 0);
-
-    return true;
+    return SUCCEEDED(Present());
 }
 
 void D3D11Renderer::Shutdown() noexcept {
     hud_.Shutdown();
+    hudReady_ = false;
     cachedInputViews_.clear();
     cachedInputTexture_ = nullptr;
     CleanupRenderTarget();
@@ -2973,7 +3004,10 @@ void D3D11Renderer::Shutdown() noexcept {
     videoProcessorEnum_.Reset();
     videoContext_.Reset();
     videoDevice_.Reset();
-    frameLatencyWaitableObject_ = nullptr;
+    if (frameLatencyWaitableObject_) {
+        CloseHandle(frameLatencyWaitableObject_);
+        frameLatencyWaitableObject_ = nullptr;
+    }
     swapChain_.Reset();
     context_.Reset();
     device_.Reset();
@@ -2996,16 +3030,16 @@ bool D3D11Renderer::CreateDeviceAndSwapChain(HWND hwnd) {
         &featureLevel,
         &context_
     );
-    if (FAILED(hr)) return false;
+    if (!CheckResult("D3D11CreateDevice", hr)) return false;
 
     ComPtr<IDXGIDevice1> dxgiDevice;
-    if (FAILED(device_.As(&dxgiDevice))) return false;
+    if (!CheckResult("Query IDXGIDevice1", device_.As(&dxgiDevice))) return false;
 
     ComPtr<IDXGIAdapter> adapter;
-    if (FAILED(dxgiDevice->GetAdapter(&adapter))) return false;
+    if (!CheckResult("GetAdapter", dxgiDevice->GetAdapter(&adapter))) return false;
 
     ComPtr<IDXGIFactory2> factory2;
-    if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory2)))) return false;
+    if (!CheckResult("Query DXGI factory", adapter->GetParent(IID_PPV_ARGS(&factory2)))) return false;
 
     DXGI_SWAP_CHAIN_DESC1 scd = {};
     scd.Width = windowWidth_;
@@ -3030,31 +3064,31 @@ bool D3D11Renderer::CreateDeviceAndSwapChain(HWND hwnd) {
         nullptr,
         &swapChain1
     );
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateSwapChainForHwnd", hr)) return false;
 
-    factory2->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    CheckResult("MakeWindowAssociation", factory2->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
 
     ComPtr<IDXGISwapChain2> swapChain2;
-    if (SUCCEEDED(swapChain1.As(&swapChain2))) {
-        swapChain2->SetMaximumFrameLatency(1);
-        frameLatencyWaitableObject_ = swapChain2->GetFrameLatencyWaitableObject();
+    if (!CheckResult("Query IDXGISwapChain2", swapChain1.As(&swapChain2)) ||
+        !CheckResult("SetMaximumFrameLatency", swapChain2->SetMaximumFrameLatency(1))) {
+        return false;
+    }
+    frameLatencyWaitableObject_ = swapChain2->GetFrameLatencyWaitableObject();
+    if (!frameLatencyWaitableObject_) {
+        std::cerr << "[Client D3D11] GetFrameLatencyWaitableObject returned no handle\n";
+        return false;
     }
 
-    hr = swapChain1.As(&swapChain_);
-    if (FAILED(hr)) return false;
-
-    device_.As(&videoDevice_);
-    context_.As(&videoContext_);
-    return true;
+    return CheckResult("Query swap chain", swapChain1.As(&swapChain_)) &&
+           CheckResult("Query video device", device_.As(&videoDevice_)) &&
+           CheckResult("Query video context", context_.As(&videoContext_));
 }
 
 bool D3D11Renderer::CreateVideoProcessor() {
-    if (!videoDevice_) return false;
-
-    videoProcessor_.Reset();
-    videoProcessorEnum_.Reset();
     cachedInputViews_.clear();
     cachedInputTexture_ = nullptr;
+    videoProcessor_.Reset();
+    videoProcessorEnum_.Reset();
 
     uint32_t inW = (videoWidth_ > 0) ? videoWidth_ : windowWidth_;
     uint32_t inH = (videoHeight_ > 0) ? videoHeight_ : windowHeight_;
@@ -3068,10 +3102,10 @@ bool D3D11Renderer::CreateVideoProcessor() {
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&desc, &videoProcessorEnum_);
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateVideoProcessorEnumerator", hr)) return false;
 
     hr = videoDevice_->CreateVideoProcessor(videoProcessorEnum_.Get(), 0, &videoProcessor_);
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateVideoProcessor", hr)) return false;
 
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE inColorSpace = {};
     inColorSpace.Usage = 0;
@@ -3093,18 +3127,15 @@ bool D3D11Renderer::CreateVideoProcessor() {
 bool D3D11Renderer::CreateRenderTarget() {
     ComPtr<ID3D11Texture2D> backBuffer;
     HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-    if (FAILED(hr)) return false;
+    if (!CheckResult("Get swap chain back buffer", hr)) return false;
 
     hr = device_->CreateRenderTargetView(backBuffer.Get(), nullptr, &renderTargetView_);
-    if (FAILED(hr)) return false;
+    if (!CheckResult("CreateRenderTargetView", hr)) return false;
 
-    if (videoDevice_ && videoProcessorEnum_) {
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
-        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), videoProcessorEnum_.Get(), &ovd, &outputView_);
-    }
-
-    return SUCCEEDED(hr);
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), videoProcessorEnum_.Get(), &ovd, &outputView_);
+    return CheckResult("CreateVideoProcessorOutputView", hr);
 }
 
 void D3D11Renderer::CleanupRenderTarget() {
@@ -3112,91 +3143,106 @@ void D3D11Renderer::CleanupRenderTarget() {
     renderTargetView_.Reset();
 }
 
-void D3D11Renderer::Resize(uint32_t width, uint32_t height) {
-    if (width == 0 || height == 0 || (width == windowWidth_ && height == windowHeight_)) return;
+bool D3D11Renderer::Resize(uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || (width == windowWidth_ && height == windowHeight_)) return true;
+
+    hud_.DiscardDeviceResources();
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    CleanupRenderTarget();
+    const HRESULT status = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN,
+                                                      DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+    if (!CheckResult("ResizeBuffers", status)) return false;
 
     windowWidth_ = width;
     windowHeight_ = height;
-
-    hud_.DiscardDeviceResources();
-    CleanupRenderTarget();
-    videoProcessor_.Reset();
-    videoProcessorEnum_.Reset();
-    cachedInputViews_.clear();
-    cachedInputTexture_ = nullptr;
-
-    swapChain_->ResizeBuffers(3, windowWidth_, windowHeight_, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
-
-    CreateVideoProcessor();
-    CreateRenderTarget();
-    hud_.CreateDeviceResources();
+    if (!CreateVideoProcessor() || !CreateRenderTarget()) return false;
+    RefreshHudResources();
 
     float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     context_->ClearRenderTargetView(renderTargetView_.Get(), clearColor);
-    swapChain_->Present(0, 0);
+    return SUCCEEDED(Present());
 }
 
-bool D3D11Renderer::WaitForFrameLatency(DWORD timeoutMs) {
-    if (!frameLatencyWaitableObject_) return true;
-    DWORD res = WaitForSingleObjectEx(frameLatencyWaitableObject_, timeoutMs, TRUE);
-    return (res == WAIT_OBJECT_0);
+HRESULT D3D11Renderer::WaitForFrameLatency(DWORD timeoutMs) {
+    const DWORD wait = WaitForSingleObject(frameLatencyWaitableObject_, timeoutMs);
+    if (wait == WAIT_OBJECT_0) return S_OK;
+    const DWORD waitError = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+    const HRESULT removed = device_->GetDeviceRemovedReason();
+    if (FAILED(removed)) return removed;
+    if (wait == WAIT_TIMEOUT) return S_FALSE;
+    return HRESULT_FROM_WIN32(waitError ? waitError : ERROR_GEN_FAILURE);
 }
 
-void D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics) {
-    if (!frame.texture || !swapChain_) return;
+bool D3D11Renderer::CheckResult(const char* operation, HRESULT result) const {
+    if (SUCCEEDED(result)) return true;
+    std::cerr << "[Client D3D11] " << operation << " failed: " << result << '\n';
+    if (device_ && (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)) {
+        std::cerr << "[Client D3D11] Device removal reason: " << device_->GetDeviceRemovedReason() << '\n';
+    }
+    return false;
+}
 
-    if (frame.width > 0 && frame.height > 0 && (frame.width != videoWidth_ || frame.height != videoHeight_)) {
+HRESULT D3D11Renderer::Present() {
+    const HRESULT status = swapChain_->Present(0, 0);
+    CheckResult("Present", status);
+    return status;
+}
+
+void D3D11Renderer::RefreshHudResources() {
+    if (hudReady_ && !hud_.CreateDeviceResources()) {
+        std::cerr << "[Client HUD] Failed to recreate drawing resources\n";
+        hud_.DiscardDeviceResources();
+    }
+}
+
+HRESULT D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics& metrics) {
+    if (!frame.texture || frame.width == 0 || frame.height == 0) {
+        CheckResult("Validate decoded frame", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+
+    if (frame.width != videoWidth_ || frame.height != videoHeight_) {
         videoWidth_ = frame.width;
         videoHeight_ = frame.height;
         hud_.DiscardDeviceResources();
         CleanupRenderTarget();
-        CreateVideoProcessor();
-        CreateRenderTarget();
-        hud_.CreateDeviceResources();
+        if (!CreateVideoProcessor() || !CreateRenderTarget()) return E_FAIL;
+        RefreshHudResources();
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    if (videoContext_ && videoProcessor_ && outputView_ && videoProcessorEnum_) {
-        if (cachedInputTexture_ != frame.texture) {
-            cachedInputTexture_ = frame.texture;
-            D3D11_TEXTURE2D_DESC texDesc = {};
-            frame.texture->GetDesc(&texDesc);
-            cachedInputViews_.assign(texDesc.ArraySize, nullptr);
-        }
-
-        if (frame.subresourceIndex >= cachedInputViews_.size()) {
-            cachedInputViews_.resize(frame.subresourceIndex + 1);
-        }
-
-        if (!cachedInputViews_[frame.subresourceIndex]) {
-            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
-            ivd.FourCC = 0;
-            ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-            ivd.Texture2D.ArraySlice = frame.subresourceIndex;
-            videoDevice_->CreateVideoProcessorInputView(
-                frame.texture,
-                videoProcessorEnum_.Get(),
-                &ivd,
-                &cachedInputViews_[frame.subresourceIndex]
-            );
-        }
-
-        ID3D11VideoProcessorInputView* inputView = cachedInputViews_[frame.subresourceIndex].Get();
-        if (inputView) {
-            D3D11_VIDEO_PROCESSOR_STREAM stream = {};
-            stream.Enable = TRUE;
-            stream.pInputSurface = inputView;
-
-            RECT srcRect = { 0, 0, static_cast<LONG>(frame.width), static_cast<LONG>(frame.height) };
-            RECT dstRect = { 0, 0, static_cast<LONG>(windowWidth_), static_cast<LONG>(windowHeight_) };
-
-            videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
-            videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
-
-            videoContext_->VideoProcessorBlt(videoProcessor_.Get(), outputView_.Get(), 0, 1, &stream);
-        }
+    if (cachedInputTexture_ != frame.texture) {
+        D3D11_TEXTURE2D_DESC texDesc = {};
+        frame.texture->GetDesc(&texDesc);
+        cachedInputViews_.assign(texDesc.ArraySize, nullptr);
+        cachedInputTexture_ = frame.texture;
     }
+
+    if (frame.subresourceIndex >= cachedInputViews_.size()) {
+        CheckResult("Validate decoder texture slice", E_INVALIDARG);
+        return E_INVALIDARG;
+    }
+
+    auto& inputView = cachedInputViews_[frame.subresourceIndex];
+    if (!inputView) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.ArraySlice = frame.subresourceIndex;
+        const HRESULT status = videoDevice_->CreateVideoProcessorInputView(
+            frame.texture, videoProcessorEnum_.Get(), &ivd, &inputView);
+        if (!CheckResult("CreateVideoProcessorInputView", status)) return status;
+    }
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+    stream.Enable = TRUE;
+    stream.pInputSurface = inputView.Get();
+    RECT srcRect = { 0, 0, static_cast<LONG>(frame.width), static_cast<LONG>(frame.height) };
+    RECT dstRect = { 0, 0, static_cast<LONG>(windowWidth_), static_cast<LONG>(windowHeight_) };
+    videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
+    videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
+    const HRESULT bltStatus = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), outputView_.Get(), 0, 1, &stream);
+    if (!CheckResult("VideoProcessorBlt", bltStatus)) return bltStatus;
 
     auto t1 = std::chrono::high_resolution_clock::now();
     metrics.bltTimeMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -3204,10 +3250,12 @@ void D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics& m
     hud_.Render(metrics);
 
     auto p0 = std::chrono::high_resolution_clock::now();
-    swapChain_->Present(0, 0);
+    const HRESULT presentStatus = Present();
     auto p1 = std::chrono::high_resolution_clock::now();
     metrics.presentTimeMs = std::chrono::duration<float, std::milli>(p1 - p0).count();
+    return presentStatus;
 }
+
 ```
 
 20. *common/CMakeLists.txt*
@@ -4043,11 +4091,11 @@ public:
     DXGICapturer();
     ~DXGICapturer() noexcept;
 
-    bool Initialize();
+    HRESULT Initialize();
     void Shutdown() noexcept;
 
     CaptureStatus AcquireFrame(ID3D11Texture2D** outTexture, uint32_t timeoutMs = 16);
-    void ReleaseFrame();
+    CaptureStatus ReleaseFrame() noexcept;
 
     void ResendCursorState();
 
@@ -4087,6 +4135,7 @@ private:
     std::function<void(const CursorShapeMessage&, const uint8_t*)> cursorShapeCallback_;
     std::function<void(const CursorPositionMessage&)> cursorPositionCallback_;
 };
+
 ```
 
 31. *host/include/capture/frame_capturer.h*
@@ -4205,12 +4254,13 @@ private:
 #include <wrl/client.h>
 #include <memory>
 #include <array>
+#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 
 class NVENCEncoder final : public IVideoEncoder {
 public:
-    NVENCEncoder();
+    explicit NVENCEncoder(const std::atomic<bool>& stopRequested);
     ~NVENCEncoder() noexcept override;
 
     bool Initialize(ID3D11Device* device, const EncoderConfig& config) override;
@@ -4248,13 +4298,14 @@ private:
     void DrainPendingCommands();
     void ApplyBitrateChange(uint32_t bitrateBps);
     bool InitializeGpuSync();
-    bool WaitForGpuCompletion();
+    HRESULT WaitForGpuCompletion();
 
     HMODULE nvencModule_{nullptr};
     std::unique_ptr<NV_ENCODE_API_FUNCTION_LIST> nvApi_;
     void* encoder_{nullptr};
     bool initialized_{false};
     bool failed_{false};
+    const std::atomic<bool>& stopRequested_;
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
@@ -4304,6 +4355,7 @@ struct EncoderConfig {
 enum class EncodeStatus {
     FrameReady,
     Retry,
+    Stopped,
     Fatal
 };
 
@@ -4620,8 +4672,8 @@ int main() {
 
         std::cout << "[Host] Initializing DXGI Capturer..." << std::endl;
         DXGICapturer capturer;
-        if (!capturer.Initialize()) {
-            std::cerr << "[Host ERROR] Capturer failed!" << std::endl;
+        if (const HRESULT status = capturer.Initialize(); FAILED(status)) {
+            std::cerr << "[Host ERROR] DXGI capture initialization failed: " << status << '\n';
             return -1;
         }
         std::cout << "[Host] Capturer OK: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
@@ -4647,7 +4699,7 @@ int main() {
             ConfigureEncoderRates(encConfig, rates);
         };
 
-        NVENCEncoder encoder;
+        NVENCEncoder encoder(stopRequested);
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
             std::cerr << "[Host ERROR] NVENC Init failed!" << std::endl;
             return -1;
@@ -4788,14 +4840,17 @@ int main() {
             const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
             if (result.status == EncodeStatus::Fatal) {
                 std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
-                return false;
+                return result.status;
+            }
+            if (result.status == EncodeStatus::Stopped) {
+                return result.status;
             }
             if (result.status == EncodeStatus::Retry) {
                 forceIDR = true;
             } else if (result.isIdr && frameSubmitted) {
                 forceIDR = false;
             }
-            return true;
+            return result.status;
         };
 
         auto restartVideoPipeline = [&] {
@@ -4809,6 +4864,33 @@ int main() {
             }
             forceIDR = true;
             return true;
+        };
+
+        auto recoverDesktop = [&] {
+            std::cout << "[Host WARNING] Reinitializing desktop capture\n";
+            HRESULT lastFailure = S_OK;
+            while (!stopRequested.load(std::memory_order_relaxed)) {
+                const HRESULT status = capturer.Initialize();
+                if (SUCCEEDED(status)) {
+                    if (stopRequested.load(std::memory_order_relaxed)) return false;
+                    encConfig.width = capturer.GetWidth();
+                    encConfig.height = capturer.GetHeight();
+                    updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
+                    if (!restartVideoPipeline()) return false;
+                    std::cout << "[Host] Desktop restored: " << encConfig.width << "x" << encConfig.height << '\n';
+                    return true;
+                }
+                if (status != lastFailure) {
+                    std::cerr << "[Host DXGI] Capture reinitialization failed: " << status << '\n';
+                    lastFailure = status;
+                }
+                if (status != DXGI_ERROR_ACCESS_LOST && status != DXGI_ERROR_SESSION_DISCONNECTED &&
+                    status != DXGI_ERROR_UNSUPPORTED && status != DXGI_ERROR_NOT_FOUND && status != E_ACCESSDENIED) {
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            return false;
         };
 
         audioCapturer.SetEncodedAudioCallback([&](const uint8_t* data, size_t size) {
@@ -4826,22 +4908,33 @@ int main() {
         bool hasInitialFrame = false;
         std::cout << "[Host] Waiting for initial desktop frame..." << std::endl;
         while (!hasInitialFrame && !stopRequested.load(std::memory_order_relaxed)) {
-            ID3D11Texture2D* capturedTexture = nullptr;
-            CaptureStatus status = capturer.AcquireFrame(&capturedTexture, 50);
-            if (status == CaptureStatus::Success && capturedTexture) {
+            ComPtr<ID3D11Texture2D> capturedTexture;
+            CaptureStatus status = capturer.AcquireFrame(capturedTexture.GetAddressOf(), 50);
+            if (status == CaptureStatus::Success) {
                 ID3D11Texture2D* nextSlotTex = encoder.GetNextInputTexture();
-                const bool converted = nextSlotTex && converter.ConvertTo(capturedTexture, nextSlotTex);
-                capturedTexture->Release();
-                capturer.ReleaseFrame();
-                if (converted) {
+                const bool converted = nextSlotTex && converter.ConvertTo(capturedTexture.Get(), nextSlotTex);
+                capturedTexture.Reset();
+                status = capturer.ReleaseFrame();
+                if (status == CaptureStatus::Success) {
+                    if (!converted) {
+                        std::cerr << "[Host ERROR] First desktop frame conversion failed\n";
+                        return -1;
+                    }
                     const auto result = encoder.EncodeCurrentSlot(true);
+                    if (result.status == EncodeStatus::Stopped) return 0;
                     if (result.status == EncodeStatus::Fatal) {
                         std::cerr << "[Host ERROR] NVENC failed while encoding the first frame\n";
                         return -1;
                     }
                     hasInitialFrame = result.status == EncodeStatus::FrameReady;
+                    continue;
                 }
-            } else {
+            }
+            if (status == CaptureStatus::AccessLost && !recoverDesktop()) {
+                return stopRequested.load(std::memory_order_relaxed) ? 0 : -1;
+            }
+            if (status == CaptureStatus::Error) return -1;
+            if (status == CaptureStatus::Timeout) {
                 INPUT in = {};
                 in.type = INPUT_MOUSE;
                 in.mi.dwFlags = MOUSEEVENTF_MOVE;
@@ -4908,64 +5001,39 @@ int main() {
                 forceIDR = true;
             }
 
-            uint32_t acquireTimeoutMs = 2;
-
-            ID3D11Texture2D* capturedTexture = nullptr;
-            CaptureStatus status = capturer.AcquireFrame(&capturedTexture, acquireTimeoutMs);
-
-            if (status == CaptureStatus::AccessLost || status == CaptureStatus::Error) {
-                std::cout << "[Host WARNING] DXGI Access Lost -> Reinitializing pipeline..." << std::endl;
-                capturer.Shutdown();
-
-                while (!stopRequested.load(std::memory_order_relaxed) && !capturer.Initialize()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                }
-                if (stopRequested.load(std::memory_order_relaxed)) {
-                    break;
-                }
-
-                std::cout << "[Host] Desktop restored: " << capturer.GetWidth() << "x" << capturer.GetHeight() << std::endl;
-                encConfig.width = capturer.GetWidth();
-                encConfig.height = capturer.GetHeight();
-                updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
-                if (!restartVideoPipeline()) {
-                    return -1;
-                }
-                continue;
-            }
+            ComPtr<ID3D11Texture2D> capturedTexture;
+            CaptureStatus status = capturer.AcquireFrame(capturedTexture.GetAddressOf(), 2);
 
             auto now = std::chrono::steady_clock::now();
 
-            if (status == CaptureStatus::Success && capturedTexture) {
+            if (status == CaptureStatus::Success) {
                 capturedFramesCount.fetch_add(1, std::memory_order_relaxed);
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
-                if (elapsedSinceLast.count() < sessionMinIntervalUs) {
-                    capturedTexture->Release();
-                    capturer.ReleaseFrame();
-                    continue;
-                }
-
-                ID3D11Texture2D* nextSlotTex = encoder.GetNextInputTexture();
-                bool converted = false;
-                if (nextSlotTex) {
-                    converted = converter.ConvertTo(capturedTexture, nextSlotTex);
-                }
-
-                capturedTexture->Release();
-                capturer.ReleaseFrame();
-
-                if (converted) {
-                    if (!encodeVideoFrame(now, false)) {
+                const bool shouldEncode = elapsedSinceLast.count() >= sessionMinIntervalUs;
+                const bool converted = !shouldEncode || converter.ConvertTo(capturedTexture.Get(), encoder.GetNextInputTexture());
+                capturedTexture.Reset();
+                status = capturer.ReleaseFrame();
+                if (status == CaptureStatus::Success && shouldEncode) {
+                    if (!converted) {
+                        std::cerr << "[Host ERROR] Desktop frame conversion failed\n";
                         return -1;
                     }
+                    const auto result = encodeVideoFrame(now, false);
+                    if (result == EncodeStatus::Stopped) return 0;
+                    if (result == EncodeStatus::Fatal) return -1;
                     lastEncodeTime = now;
                 }
-            } else if (status == CaptureStatus::Timeout) {
+            }
+            if (status == CaptureStatus::AccessLost && !recoverDesktop()) {
+                return stopRequested.load(std::memory_order_relaxed) ? 0 : -1;
+            }
+            if (status == CaptureStatus::Error) return -1;
+            if (status == CaptureStatus::Timeout) {
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
                 if (elapsedSinceLast >= kKeepAliveInterval) {
-                    if (!encodeVideoFrame(now, true)) {
-                        return -1;
-                    }
+                    const auto result = encodeVideoFrame(now, true);
+                    if (result == EncodeStatus::Stopped) return 0;
+                    if (result == EncodeStatus::Fatal) return -1;
                     lastEncodeTime = now;
                 }
             }
@@ -5415,6 +5483,18 @@ void WasapiOpusCapturer::Stop() noexcept {
 #include "capture/dxgi_capturer.h"
 #include <iostream>
 
+namespace {
+
+CaptureStatus CaptureFailure(const char* operation, HRESULT hr) {
+    std::cerr << "[Host DXGI] " << operation << " failed: " << hr << '\n';
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_SESSION_DISCONNECTED) {
+        return CaptureStatus::AccessLost;
+    }
+    return CaptureStatus::Error;
+}
+
+}
+
 DXGICapturer::DXGICapturer() {
     shapeBuffer_.resize(64 * 64 * 4);
     convertedShapeBuffer_.resize(64 * 64 * 4);
@@ -5424,7 +5504,7 @@ DXGICapturer::~DXGICapturer() noexcept {
     Shutdown();
 }
 
-bool DXGICapturer::Initialize() {
+HRESULT DXGICapturer::Initialize() {
     Shutdown();
 
     D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
@@ -5437,30 +5517,35 @@ bool DXGICapturer::Initialize() {
         D3D11_SDK_VERSION, &device_, &featureLevel, &context_
     );
 
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIDevice> dxgiDevice;
     hr = device_.As(&dxgiDevice);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIAdapter> dxgiAdapter;
     hr = dxgiDevice->GetAdapter(&dxgiAdapter);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIOutput> dxgiOutput;
-    if (FAILED(dxgiAdapter->EnumOutputs(0, &dxgiOutput))) return false;
+    hr = dxgiAdapter->EnumOutputs(0, &dxgiOutput);
+    if (FAILED(hr)) return hr;
 
     ComPtr<IDXGIOutput1> dxgiOutput1;
     hr = dxgiOutput.As(&dxgiOutput1);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return hr;
 
-    DXGI_OUTPUT_DESC outDesc;
-    dxgiOutput->GetDesc(&outDesc);
+    DXGI_OUTPUT_DESC outDesc = {};
+    hr = dxgiOutput->GetDesc(&outDesc);
+    if (FAILED(hr)) return hr;
+    if (outDesc.DesktopCoordinates.right <= outDesc.DesktopCoordinates.left ||
+        outDesc.DesktopCoordinates.bottom <= outDesc.DesktopCoordinates.top) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
     width_ = outDesc.DesktopCoordinates.right - outDesc.DesktopCoordinates.left;
     height_ = outDesc.DesktopCoordinates.bottom - outDesc.DesktopCoordinates.top;
 
-    hr = dxgiOutput1->DuplicateOutput(device_.Get(), &duplication_);
-    return SUCCEEDED(hr);
+    return dxgiOutput1->DuplicateOutput(device_.Get(), &duplication_);
 }
 
 void DXGICapturer::Shutdown() noexcept {
@@ -5468,6 +5553,8 @@ void DXGICapturer::Shutdown() noexcept {
     duplication_.Reset();
     context_.Reset();
     device_.Reset();
+    width_ = 0;
+    height_ = 0;
 }
 
 void DXGICapturer::ResendCursorState() {
@@ -5480,9 +5567,13 @@ void DXGICapturer::ResendCursorState() {
 }
 
 CaptureStatus DXGICapturer::AcquireFrame(ID3D11Texture2D** outTexture, uint32_t timeoutMs) {
-    if (!duplication_ || !outTexture) return CaptureStatus::AccessLost;
+    if (!outTexture) return CaptureFailure("AcquireFrame", E_POINTER);
+    *outTexture = nullptr;
+    if (!duplication_) return CaptureFailure("AcquireFrame", E_UNEXPECTED);
 
-    ReleaseFrame();
+    if (const auto status = ReleaseFrame(); status != CaptureStatus::Success) {
+        return status;
+    }
 
     DXGI_OUTDUPL_FRAME_INFO frameInfo = {};
     ComPtr<IDXGIResource> desktopResource;
@@ -5495,14 +5586,15 @@ CaptureStatus DXGICapturer::AcquireFrame(ID3D11Texture2D** outTexture, uint32_t 
     }
 
     if (FAILED(hr)) {
-        return CaptureStatus::AccessLost;
+        return CaptureFailure("AcquireNextFrame", hr);
     }
 
     frameAcquired_ = true;
-    hr = desktopResource.As(&currentFrameTexture_);
+    hr = desktopResource ? desktopResource.As(&currentFrameTexture_) : E_UNEXPECTED;
     if (FAILED(hr)) {
-        ReleaseFrame();
-        return CaptureStatus::AccessLost;
+        const auto textureStatus = CaptureFailure("Query desktop frame texture", hr);
+        const auto status = ReleaseFrame();
+        return status == CaptureStatus::Success ? textureStatus : status;
     }
 
     ProcessCursor(frameInfo);
@@ -5512,12 +5604,14 @@ CaptureStatus DXGICapturer::AcquireFrame(ID3D11Texture2D** outTexture, uint32_t 
     return CaptureStatus::Success;
 }
 
-void DXGICapturer::ReleaseFrame() {
-    if (frameAcquired_ && duplication_) {
-        currentFrameTexture_.Reset();
-        duplication_->ReleaseFrame();
-        frameAcquired_ = false;
+CaptureStatus DXGICapturer::ReleaseFrame() noexcept {
+    if (!frameAcquired_) {
+        return CaptureStatus::Success;
     }
+    frameAcquired_ = false;
+    currentFrameTexture_.Reset();
+    const HRESULT hr = duplication_ ? duplication_->ReleaseFrame() : E_UNEXPECTED;
+    return FAILED(hr) ? CaptureFailure("ReleaseFrame", hr) : CaptureStatus::Success;
 }
 
 void DXGICapturer::ProcessCursor(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
@@ -5691,11 +5785,23 @@ void DXGICapturer::ProcessCursor(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
         }
     }
 }
+
 ```
 
 43. *host/src/color_converter/d3d11_video_processor.cpp*
 ```
 #include "color_converter/d3d11_video_processor.h"
+#include <iostream>
+
+namespace {
+
+bool CheckConversionResult(const char* operation, HRESULT result) {
+    if (SUCCEEDED(result)) return true;
+    std::cerr << "[Host D3D11] " << operation << " failed: " << result << '\n';
+    return false;
+}
+
+}
 
 D3D11VideoProcessorConverter::D3D11VideoProcessorConverter() = default;
 
@@ -5770,23 +5876,23 @@ bool D3D11VideoProcessorConverter::InitializeVideoPipeline() {
     contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
 
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&contentDesc, &videoProcessorEnumerator_);
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessorEnumerator", hr)) {
         return false;
     }
 
     UINT flags = 0;
     hr = videoProcessorEnumerator_->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &flags);
-    if (FAILED(hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+    if (!CheckConversionResult("Check BGRA input format", hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
         return false;
     }
 
     hr = videoProcessorEnumerator_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &flags);
-    if (FAILED(hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+    if (!CheckConversionResult("Check NV12 output format", hr) || !(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
         return false;
     }
 
     hr = videoDevice_->CreateVideoProcessor(videoProcessorEnumerator_.Get(), 0, &videoProcessor_);
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessor", hr)) {
         return false;
     }
 
@@ -5819,7 +5925,7 @@ bool D3D11VideoProcessorConverter::CreateOutputResources() {
     texDesc.MiscFlags = 0;
 
     HRESULT hr = device_->CreateTexture2D(&texDesc, nullptr, &outputTextureNV12_);
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("Create NV12 texture", hr)) {
         return false;
     }
 
@@ -5834,7 +5940,7 @@ bool D3D11VideoProcessorConverter::CreateOutputResources() {
         &outputView_
     );
 
-    return SUCCEEDED(hr);
+    return CheckConversionResult("CreateVideoProcessorOutputView", hr);
 }
 
 ID3D11VideoProcessorOutputView* D3D11VideoProcessorConverter::GetOrCreateOutputView(ID3D11Texture2D* texture) {
@@ -5859,7 +5965,7 @@ ID3D11VideoProcessorOutputView* D3D11VideoProcessorConverter::GetOrCreateOutputV
         &newView
     );
 
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessorOutputView", hr)) {
         return nullptr;
     }
 
@@ -5892,7 +5998,7 @@ ID3D11VideoProcessorInputView* D3D11VideoProcessorConverter::GetOrCreateInputVie
         &newView
     );
 
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("CreateVideoProcessorInputView", hr)) {
         return nullptr;
     }
 
@@ -5936,7 +6042,7 @@ bool D3D11VideoProcessorConverter::Convert(ID3D11Texture2D* pInputTexture, ID3D1
         &streamData
     );
 
-    if (FAILED(hr)) {
+    if (!CheckConversionResult("VideoProcessorBlt", hr)) {
         return false;
     }
 
@@ -5983,13 +6089,16 @@ bool D3D11VideoProcessorConverter::ConvertTo(ID3D11Texture2D* pInputTexture, ID3
         &streamData
     );
 
-    return SUCCEEDED(hr);
+    return CheckConversionResult("VideoProcessorBlt", hr);
 }
+
 ```
 
 44. *host/src/encoder/nvenc_encoder.cpp*
 ```
 #include "encoder/nvenc_encoder.h"
+#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <cstring>
 #include <utility>
@@ -6006,7 +6115,7 @@ bool CheckNvencStatus(const char* operation, NVENCSTATUS status) {
 
 }
 
-NVENCEncoder::NVENCEncoder() = default;
+NVENCEncoder::NVENCEncoder(const std::atomic<bool>& stopRequested) : stopRequested_(stopRequested) {}
 
 NVENCEncoder::~NVENCEncoder() noexcept {
     Shutdown();
@@ -6038,20 +6147,52 @@ bool NVENCEncoder::InitializeGpuSync() {
     return true;
 }
 
-bool NVENCEncoder::WaitForGpuCompletion() {
+HRESULT NVENCEncoder::WaitForGpuCompletion() {
+    constexpr auto WAIT_SLICE = std::chrono::milliseconds(50);
+    constexpr auto FENCE_TIMEOUT = std::chrono::seconds(2);
+    constexpr HRESULT CANCELLED = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    if (stopRequested_.load(std::memory_order_relaxed)) {
+        return CANCELLED;
+    }
     if (!context4_ || !gpuFence_ || !fenceEvent_) {
-        return false;
+        return E_UNEXPECTED;
     }
-    ++fenceValue_;
-    context4_->Signal(gpuFence_.Get(), fenceValue_);
-    if (FAILED(gpuFence_->SetEventOnCompletion(fenceValue_, fenceEvent_))) {
-        return false;
+    const auto value = ++fenceValue_;
+    HRESULT hr = context4_->Signal(gpuFence_.Get(), value);
+    if (FAILED(hr)) {
+        std::cerr << "[NVENC ERROR] D3D11 Signal failed: " << hr << '\n';
+        return hr;
     }
-    WaitForSingleObject(fenceEvent_, INFINITE);
-    if (device_->GetDeviceRemovedReason() != S_OK) {
-        return false;
+    hr = gpuFence_->SetEventOnCompletion(value, fenceEvent_);
+    if (FAILED(hr)) {
+        std::cerr << "[NVENC ERROR] SetEventOnCompletion failed: " << hr << '\n';
+        return hr;
     }
-    return true;
+
+    const auto deadline = std::chrono::steady_clock::now() + FENCE_TIMEOUT;
+    while (!stopRequested_.load(std::memory_order_relaxed)) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) {
+            std::cerr << "[NVENC ERROR] GPU fence timed out\n";
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+
+        const DWORD wait = WaitForSingleObject(fenceEvent_, static_cast<DWORD>((std::min)(remaining, WAIT_SLICE).count()));
+        if (stopRequested_.load(std::memory_order_relaxed)) {
+            return CANCELLED;
+        }
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT) {
+            const auto error = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+            std::cerr << "[NVENC ERROR] GPU fence wait failed: " << error << '\n';
+            return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+        }
+        hr = device_->GetDeviceRemovedReason();
+        if (FAILED(hr) || wait == WAIT_OBJECT_0) {
+            return hr;
+        }
+    }
+    return CANCELLED;
 }
 
 bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config) {
@@ -6272,14 +6413,14 @@ void NVENCEncoder::Shutdown() noexcept {
         nvencModule_ = nullptr;
     }
 
-    if (fenceEvent_) {
-        CloseHandle(fenceEvent_);
-        fenceEvent_ = nullptr;
-    }
     gpuFence_.Reset();
     context4_.Reset();
     context_.Reset();
     device_.Reset();
+    if (fenceEvent_) {
+        CloseHandle(fenceEvent_);
+        fenceEvent_ = nullptr;
+    }
     fenceValue_ = 0;
     lastValidSlot_ = -1;
     currentSlot_ = 0;
@@ -6373,10 +6514,18 @@ EncodeResult NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
         return {EncodeStatus::Fatal};
     }
 
+    if (stopRequested_.load(std::memory_order_relaxed)) {
+        return {EncodeStatus::Stopped};
+    }
     DrainPendingCommands();
 
-    if (!WaitForGpuCompletion()) {
-        std::cerr << "[NVENC ERROR] GPU input synchronization failed\n";
+    const HRESULT fenceStatus = WaitForGpuCompletion();
+    if (fenceStatus == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        failed_ = true;
+        return {EncodeStatus::Stopped};
+    }
+    if (FAILED(fenceStatus)) {
+        std::cerr << "[NVENC ERROR] GPU input synchronization failed: " << fenceStatus << '\n';
         failed_ = true;
         return {EncodeStatus::Fatal};
     }
