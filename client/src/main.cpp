@@ -28,10 +28,14 @@ struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     uint64_t captureTimestampUs{0};
     uint64_t generation{0};
+    bool startsGeneration{false};
     float frameIntervalMs{0.0f};
     float frameJitterMs{0.0f};
     WebRTCClient::NetworkMetrics networkMetrics;
 };
+
+enum class VideoDecodeState { WaitingForIDR, Resetting, Decoding };
+static constexpr uint64_t INITIAL_VIDEO_GENERATION = 1;
 
 static void EnableHighDPI() {
     typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
@@ -236,11 +240,15 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint64_t> lastDecoderOutputMs{0};
     std::atomic<uint64_t> lastRenderOutputMs{0};
     std::atomic<bool> renderFailed{false};
+    std::atomic<uint64_t> recoveryGeneration{INITIAL_VIDEO_GENERATION};
+    std::atomic<uint64_t> rejectedRecoveryGeneration{0};
+    uint64_t activeDecodeGeneration = 0;
     uint32_t presentedFrames = 0;
 
     std::chrono::high_resolution_clock::time_point decodeStartTime;
     decoder.SetFrameCallback([&](const DecodedFrame& frame) {
         if (renderFailed.load(std::memory_order_relaxed)) return;
+        if (activeDecodeGeneration != recoveryGeneration.load(std::memory_order_acquire)) return;
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
@@ -288,7 +296,6 @@ int main(int argc, char* argv[]) try {
     });
 
     SPSCQueue<EncodedVideoPacket, 32> videoQueue;
-    std::atomic<uint64_t> recoveryGeneration{0};
     HANDLE videoEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!videoEvent) {
         std::cerr << "[Client ERROR] CreateEventW failed: " << GetLastError() << std::endl;
@@ -343,16 +350,21 @@ int main(int argc, char* argv[]) try {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
         auto lastFpsTime = std::chrono::steady_clock::now();
-        uint64_t decoderGeneration = 0;
+        uint64_t decoderGeneration = INITIAL_VIDEO_GENERATION;
+        auto decoderState = VideoDecodeState::WaitingForIDR;
         auto applyPendingReset = [&]() {
             const auto requested = recoveryGeneration.load(std::memory_order_acquire);
             if (decoderGeneration != requested) {
+                decoderState = VideoDecodeState::Resetting;
+            }
+            if (decoderState == VideoDecodeState::Resetting) {
                 if (!decoder.Flush()) {
                     std::cerr << "[Client ERROR] Decoder reset failed\n";
                     renderFailed.store(true, std::memory_order_relaxed);
                     return false;
                 }
                 decoderGeneration = requested;
+                decoderState = VideoDecodeState::WaitingForIDR;
             }
             return true;
         };
@@ -416,7 +428,8 @@ int main(int argc, char* argv[]) try {
         EncodedVideoPacket pkt;
         if (videoQueue.Pop(pkt)) {
             if (!applyPendingReset()) break;
-            if (pkt.generation != decoderGeneration) {
+            if (pkt.generation != decoderGeneration ||
+                (decoderState == VideoDecodeState::WaitingForIDR && !pkt.startsGeneration)) {
                 continue;
             }
 
@@ -445,9 +458,18 @@ int main(int argc, char* argv[]) try {
             metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
 
             decodeStartTime = std::chrono::high_resolution_clock::now();
-            if (decoder.Decode(pkt.data, true) == DecodeStatus::Failed) {
+            activeDecodeGeneration = pkt.generation;
+            const auto decodeStatus = decoder.Decode(pkt.data, true);
+            if (decodeStatus == DecodeStatus::Failed) {
                 renderFailed.store(true, std::memory_order_relaxed);
                 break;
+            }
+            if (decoderState == VideoDecodeState::WaitingForIDR) {
+                if (decodeStatus == DecodeStatus::Accepted) {
+                    decoderState = VideoDecodeState::Decoding;
+                } else {
+                    rejectedRecoveryGeneration.store(decoderGeneration, std::memory_order_release);
+                }
             }
         } else {
             auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -488,19 +510,25 @@ int main(int argc, char* argv[]) try {
         client.SendInputData(data, size);
     });
 
-    client.SetOnWaitingForIDRCallback(requestDecoderReset);
+    client.SetDecoderResetCallback(requestDecoderReset);
 
     client.SetVideoCallback([&, lastPacketReceiveTime = std::chrono::steady_clock::time_point{},
-                             lastFrameGeneration = uint64_t{0}](const uint8_t* data, size_t size,
-                                 uint64_t timestampUs, const WebRTCClient::NetworkMetrics& networkMetrics) mutable {
-        if (size == 0 || size > ProtocolLimits::VIDEO_FRAME_BYTES) return;
+                             lastFrameGeneration = uint64_t{0}](std::span<const uint8_t> data, uint64_t timestampUs,
+                                 const WebRTCClient::NetworkMetrics& networkMetrics, bool startsGeneration) mutable {
+        using VideoSubmission = WebRTCClient::VideoSubmission;
+        const auto generation = recoveryGeneration.load(std::memory_order_acquire);
+        if (data.empty() || data.size() > ProtocolLimits::VIDEO_FRAME_BYTES ||
+            generation == rejectedRecoveryGeneration.load(std::memory_order_acquire)) {
+            return VideoSubmission::Rejected;
+        }
         auto now = std::chrono::steady_clock::now();
         clientAssembledFrames.fetch_add(1, std::memory_order_relaxed);
         lastNetFrameReceiveMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count()), std::memory_order_relaxed);
 
         EncodedVideoPacket pkt;
-        pkt.generation = recoveryGeneration.load(std::memory_order_acquire);
+        pkt.generation = generation;
+        pkt.startsGeneration = startsGeneration;
         if (lastPacketReceiveTime != std::chrono::steady_clock::time_point{} &&
             lastFrameGeneration == pkt.generation) {
             pkt.frameIntervalMs = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
@@ -509,17 +537,16 @@ int main(int argc, char* argv[]) try {
         lastPacketReceiveTime = now;
         lastFrameGeneration = pkt.generation;
         pkt.networkMetrics = networkMetrics;
-        pkt.data.reserve(size + AV_INPUT_BUFFER_PADDING_SIZE);
-        pkt.data.assign(data, data + size);
-        pkt.data.resize(size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+        pkt.data.reserve(data.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+        pkt.data.assign(data.begin(), data.end());
+        pkt.data.resize(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
         pkt.captureTimestampUs = timestampUs;
         if (videoQueue.Push(std::move(pkt))) {
             signalVideo();
-        } else {
-            clientQueuePushFails.fetch_add(1, std::memory_order_relaxed);
-            requestDecoderReset();
-            client.NotifyFrameDropped();
+            return VideoSubmission::Queued;
         }
+        clientQueuePushFails.fetch_add(1, std::memory_order_relaxed);
+        return VideoSubmission::QueueFull;
     });
 
     client.SetAudioCallback([&](const uint8_t* data, size_t size) {

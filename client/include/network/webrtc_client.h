@@ -21,7 +21,10 @@ public:
         uint64_t lostPacketsTotal{0};
     };
 
-    using VideoCallback = std::function<void(const uint8_t*, size_t, uint64_t, const NetworkMetrics&)>;
+    enum class VideoSubmission { Queued, QueueFull, Rejected };
+
+    using VideoCallback =
+        std::function<VideoSubmission(std::span<const uint8_t>, uint64_t, const NetworkMetrics&, bool)>;
 
     WebRTCClient();
     ~WebRTCClient() noexcept;
@@ -33,7 +36,6 @@ public:
     void OnSignalingDisconnected();
     void SendInputData(const uint8_t* data, size_t size);
     void SendClientConfig(const ClientConfigMessage& config);
-    void NotifyFrameDropped();
 
     void SetSignalingSender(std::function<void(const std::string&)> callback) {
         signalingSend_ = std::move(callback);
@@ -50,19 +52,23 @@ public:
     void SetCursorPositionCallback(std::function<void(const CursorPositionMessage&)> callback) {
         cursorPositionCallback_ = std::move(callback);
     }
-    void SetOnWaitingForIDRCallback(std::function<void()> callback) {
-        onWaitingForIDR_ = std::move(callback);
+    void SetDecoderResetCallback(std::function<void()> callback) {
+        decoderResetCallback_ = std::move(callback);
     }
 
     bool IsConnected() const { return connected_; }
 
 private:
+    enum class VideoInputState { Initializing, WaitingForIDR, Decoding, Stopped };
+    enum class AssemblyState { Empty, Collecting, DiscardUntilMarker, RejectedTimestamp };
+
     void OnRtpPacketReceived(const uint8_t* data, size_t size);
     void DrainReorderBuffer();
     void ProcessOrderedPacket(const uint8_t* data, size_t size);
     void RejectCurrentVideoFrame();
     void ClearVideoAssembly() noexcept;
     void DispatchAssembledFrame();
+    void BeginVideoRecovery(std::chrono::steady_clock::time_point now);
     void CheckAndSendFeedback();
     void HandleSignalingMessage(const std::string& msg);
     void ApplyClientConfig(const ClientConfigMessage& config);
@@ -109,11 +115,9 @@ private:
     std::vector<uint8_t> fuBuffer_;
     uint32_t currentFrameTimestamp_{0};
     std::size_t framePacketCount_{0};
-    bool frameRejected_{false};
-    bool hasFrameData_{false};
+    AssemblyState assemblyState_{AssemblyState::Empty};
+    VideoInputState videoInputState_{VideoInputState::Stopped};
     Hevc::Recovery hevcRecovery_;
-    bool isFrameCorrupted_{false};
-    bool waitingForIDR_{true};
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
     std::chrono::steady_clock::time_point waitingForIDRSince_{};
@@ -132,5 +136,5 @@ private:
     std::function<void(const uint8_t* data, size_t size)> audioCallback_;
     std::function<void(const CursorShapeMessage&, const uint8_t*)> cursorShapeCallback_;
     std::function<void(const CursorPositionMessage&)> cursorPositionCallback_;
-    std::function<void()> onWaitingForIDR_;
+    std::function<void()> decoderResetCallback_;
 };

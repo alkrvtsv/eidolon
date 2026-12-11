@@ -6,7 +6,6 @@
 
 WebRTCClient::WebRTCClient() {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
-    waitingForIDRSince_ = lastFeedbackTime_;
 }
 
 WebRTCClient::~WebRTCClient() noexcept {
@@ -26,6 +25,7 @@ void WebRTCClient::RecreatePeerConnection() {
 
     pc_ = std::make_shared<rtc::PeerConnection>(config);
     auto session = std::make_shared<SessionGate>();
+    videoInputState_ = VideoInputState::Initializing;
     session_.store(session);
 
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
@@ -51,6 +51,7 @@ void WebRTCClient::RecreatePeerConnection() {
         if (videoTrack_) return;
         std::cout << "[WebRTC Client] Inbound Track: " << track->description().type() << std::endl;
         videoTrack_ = std::move(track);
+        BeginVideoRecovery(std::chrono::steady_clock::now());
         videoTrack_->onMessage(SessionGate::Guard(weakSession.lock(), [this](std::variant<rtc::binary, std::string> data) {
             if (std::holds_alternative<rtc::binary>(data)) {
                 const auto& bin = std::get<rtc::binary>(data);
@@ -218,16 +219,11 @@ void WebRTCClient::DrainReorderBuffer() {
                 uint16_t lost = static_cast<uint16_t>(seq - nextExpectedSeq_);
                 networkMetrics_.lostPacketsTotal += lost;
                 periodLostPackets_ += lost;
-                isFrameCorrupted_ = true;
-                waitingForIDR_ = true;
+                ClearVideoAssembly();
+                assemblyState_ = AssemblyState::DiscardUntilMarker;
+                BeginVideoRecovery(now);
                 waitingForIDRSince_ = now;
-                hevcRecovery_ = {};
-                fuBuffer_.clear();
                 hasGapDetected_ = false;
-
-                if (onWaitingForIDR_) {
-                    onWaitingForIDR_();
-                }
 
                 std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets! Waiting for IDR. Expected seq: "
                           << nextExpectedSeq_ << ", advancing to: " << seq
@@ -257,7 +253,7 @@ void WebRTCClient::DrainReorderBuffer() {
 void WebRTCClient::ClearVideoAssembly() noexcept {
     assembledFrameBuffer_.clear();
     fuBuffer_.clear();
-    hasFrameData_ = false;
+    assemblyState_ = AssemblyState::Empty;
     framePacketCount_ = 0;
 }
 
@@ -266,28 +262,38 @@ void WebRTCClient::DispatchAssembledFrame() {
         RejectCurrentVideoFrame();
         return;
     }
-    if (!assembledFrameBuffer_.empty() && !isFrameCorrupted_) {
-        if (waitingForIDR_) {
-            if (!hevcRecovery_.Prepare(assembledFrameBuffer_)) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now - waitingForIDRSince_ >= std::chrono::milliseconds(kIdrWaitSafetyMs)) {
-                    waitingForIDRSince_ = now;
-                    RequestIDR();
-                }
-                ClearVideoAssembly();
-                return;
-            }
-            hevcRecovery_ = {};
-            waitingForIDR_ = false;
-            std::cout << "[WebRTC] Complete IDR received, resuming decode" << std::endl;
+    if (assembledFrameBuffer_.empty() || !videoCallback_) {
+        ClearVideoAssembly();
+        return;
+    }
+
+    const bool startsGeneration = videoInputState_ == VideoInputState::WaitingForIDR;
+    if (startsGeneration && !hevcRecovery_.Prepare(assembledFrameBuffer_)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - waitingForIDRSince_ >= std::chrono::milliseconds(kIdrWaitSafetyMs)) {
+            waitingForIDRSince_ = now;
+            RequestIDR();
         }
-        if (videoCallback_) {
-            const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
-            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
+        ClearVideoAssembly();
+        return;
+    }
+
+    const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
+    const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
+    if (result != VideoSubmission::Queued) {
+        const auto now = std::chrono::steady_clock::now();
+        BeginVideoRecovery(now);
+        waitingForIDRSince_ = now;
+        if (result == VideoSubmission::QueueFull) {
+            std::cerr << "[WebRTC QUEUE DROP] Frame dropped -> waiting for IDR" << std::endl;
         }
+        RequestIDR();
+    } else if (startsGeneration) {
+        hevcRecovery_ = {};
+        videoInputState_ = VideoInputState::Decoding;
+        std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
     }
     ClearVideoAssembly();
-    isFrameCorrupted_ = false;
 }
 
 void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
@@ -299,22 +305,17 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
     const uint8_t* payload = data + ProtocolLimits::RTP_HEADER_BYTES;
     const size_t payloadSize = size - ProtocolLimits::RTP_HEADER_BYTES;
 
-    if (frameRejected_ && rtpTimestamp == currentFrameTimestamp_) return;
-    if (hasFrameData_ && rtpTimestamp != currentFrameTimestamp_) {
-        if (isFrameCorrupted_) {
-            ClearVideoAssembly();
-        } else {
-            RejectCurrentVideoFrame();
-        }
-    }
-    frameRejected_ = false;
-    currentFrameTimestamp_ = rtpTimestamp;
-    hasFrameData_ = true;
-
-    if (isFrameCorrupted_) {
-        if (marker) DispatchAssembledFrame();
+    if (videoInputState_ != VideoInputState::WaitingForIDR && videoInputState_ != VideoInputState::Decoding) return;
+    if (assemblyState_ == AssemblyState::DiscardUntilMarker) {
+        if (marker) ClearVideoAssembly();
         return;
     }
+    if (assemblyState_ == AssemblyState::RejectedTimestamp && rtpTimestamp == currentFrameTimestamp_) return;
+    if (assemblyState_ == AssemblyState::Collecting && rtpTimestamp != currentFrameTimestamp_) {
+        RejectCurrentVideoFrame();
+    }
+    currentFrameTimestamp_ = rtpTimestamp;
+    assemblyState_ = AssemblyState::Collecting;
 
     const uint8_t nalType = Hevc::NalType(payload[0]);
     if (framePacketCount_ == ProtocolLimits::RTP_SEQUENCE_WINDOW || payloadSize < 3 ||
@@ -368,22 +369,22 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
 }
 
 void WebRTCClient::RejectCurrentVideoFrame() {
-    frameRejected_ = true;
     ClearVideoAssembly();
-    hevcRecovery_ = {};
-
+    assemblyState_ = AssemblyState::RejectedTimestamp;
     const auto now = std::chrono::steady_clock::now();
-    if (!waitingForIDR_) {
-        waitingForIDR_ = true;
-        waitingForIDRSince_ = now;
-        if (onWaitingForIDR_) {
-            onWaitingForIDR_();
-        }
-    }
+    BeginVideoRecovery(now);
     if (now - lastIdrRequestTime_ >= std::chrono::milliseconds(150)) {
         lastIdrRequestTime_ = now;
         RequestIDR();
     }
+}
+
+void WebRTCClient::BeginVideoRecovery(std::chrono::steady_clock::time_point now) {
+    const auto previous = videoInputState_;
+    videoInputState_ = VideoInputState::WaitingForIDR;
+    hevcRecovery_ = {};
+    if (previous != VideoInputState::WaitingForIDR) waitingForIDRSince_ = now;
+    if (previous == VideoInputState::Decoding && decoderResetCallback_) decoderResetCallback_();
 }
 
 void WebRTCClient::Shutdown() noexcept {
@@ -391,12 +392,10 @@ void WebRTCClient::Shutdown() noexcept {
 }
 
 void WebRTCClient::CloseSession() noexcept {
-    if (auto session = session_.exchange(nullptr)) {
-        session->Retire();
-        if (onWaitingForIDR_) {
-            onWaitingForIDR_();
-        }
-    }
+    const auto session = session_.exchange(nullptr);
+    if (session) session->Retire();
+    videoInputState_ = VideoInputState::Stopped;
+    if (session && decoderResetCallback_) decoderResetCallback_();
     connected_ = false;
     hasRemoteDescription_ = false;
     restartRequested_ = false;
@@ -409,12 +408,8 @@ void WebRTCClient::CloseSession() noexcept {
 
     ClearVideoAssembly();
     hevcRecovery_ = {};
-    isFrameCorrupted_ = false;
-    waitingForIDR_ = true;
-    waitingForIDRSince_ = std::chrono::steady_clock::now();
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
-    frameRejected_ = false;
     networkMetrics_ = {};
     periodReceivedPackets_ = 0;
     periodLostPackets_ = 0;
@@ -551,15 +546,6 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     msg.count = (std::min)(count, ProtocolLimits::NACK_PACKETS);
     const auto bytes = WriteProtocolMessage(msg);
     TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK");
-}
-
-void WebRTCClient::NotifyFrameDropped() {
-    waitingForIDR_ = true;
-    waitingForIDRSince_ = std::chrono::steady_clock::now();
-    hevcRecovery_ = {};
-    isFrameCorrupted_ = true;
-    std::cerr << "[WebRTC QUEUE DROP] Frame dropped -> waiting for IDR" << std::endl;
-    RequestIDR();
 }
 
 void WebRTCClient::RequestIDR() {
