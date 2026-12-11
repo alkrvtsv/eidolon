@@ -6,6 +6,7 @@
 
 WebRTCClient::WebRTCClient() {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
+    waitingForIDRSince_ = lastFeedbackTime_;
 }
 
 WebRTCClient::~WebRTCClient() noexcept {
@@ -220,7 +221,7 @@ void WebRTCClient::DrainReorderBuffer() {
                 isFrameCorrupted_ = true;
                 waitingForIDR_ = true;
                 waitingForIDRSince_ = now;
-                receivedSpsPps_ = false;
+                hevcRecovery_ = {};
                 fuBuffer_.clear();
                 hasGapDetected_ = false;
 
@@ -253,139 +254,123 @@ void WebRTCClient::DrainReorderBuffer() {
     }
 }
 
-void WebRTCClient::DispatchAssembledFrame() {
-    framePacketCount_ = 0;
-    if (!assembledFrameBuffer_.empty() && !isFrameCorrupted_) {
-        if (waitingForIDR_) {
-            if (ContainsKeyframeNal()) {
-                waitingForIDR_ = false;
-                std::cout << "[WebRTC] IDR received, resuming decode" << std::endl;
-            } else {
-                auto now = std::chrono::steady_clock::now();
-                auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - waitingForIDRSince_).count();
-                if (waitMs >= kIdrWaitSafetyMs) {
-                    waitingForIDRSince_ = now;
-                    RequestIDR();
-                }
-                assembledFrameBuffer_.clear();
-                fuBuffer_.clear();
-                hasFrameData_ = false;
-                return;
-            }
-        }
-
-        if (!receivedSpsPps_) {
-            const uint8_t* buf = assembledFrameBuffer_.data();
-            size_t bufSize = assembledFrameBuffer_.size();
-            for (size_t i = 0; i + 4 < bufSize; ++i) {
-                if (buf[i] == 0 && buf[i + 1] == 0 && ((buf[i + 2] == 1) || (buf[i + 2] == 0 && buf[i + 3] == 1))) {
-                    size_t typeIdx = (buf[i + 2] == 1) ? (i + 3) : (i + 4);
-                    if (typeIdx < bufSize) {
-                        uint8_t nType = (buf[typeIdx] >> 1) & 0x3F;
-                        if (nType == 32 || nType == 33 || nType == 34) {
-                            receivedSpsPps_ = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (receivedSpsPps_ && videoCallback_) {
-            uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
-            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
-        }
-    }
-
+void WebRTCClient::ClearVideoAssembly() noexcept {
     assembledFrameBuffer_.clear();
     fuBuffer_.clear();
     hasFrameData_ = false;
+    framePacketCount_ = 0;
+}
+
+void WebRTCClient::DispatchAssembledFrame() {
+    if (!fuBuffer_.empty()) {
+        RejectCurrentVideoFrame();
+        return;
+    }
+    if (!assembledFrameBuffer_.empty() && !isFrameCorrupted_) {
+        if (waitingForIDR_) {
+            if (!hevcRecovery_.Prepare(assembledFrameBuffer_)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - waitingForIDRSince_ >= std::chrono::milliseconds(kIdrWaitSafetyMs)) {
+                    waitingForIDRSince_ = now;
+                    RequestIDR();
+                }
+                ClearVideoAssembly();
+                return;
+            }
+            hevcRecovery_ = {};
+            waitingForIDR_ = false;
+            std::cout << "[WebRTC] Complete IDR received, resuming decode" << std::endl;
+        }
+        if (videoCallback_) {
+            const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
+            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
+        }
+    }
+    ClearVideoAssembly();
     isFrameCorrupted_ = false;
 }
 
 void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
-    bool marker = (data[1] & 0x80) != 0;
-    uint32_t rtpTimestamp = (static_cast<uint32_t>(data[4]) << 24) |
-                            (static_cast<uint32_t>(data[5]) << 16) |
-                            (static_cast<uint32_t>(data[6]) << 8) |
-                            static_cast<uint32_t>(data[7]);
-
+    const bool marker = (data[1] & 0x80) != 0;
+    const uint32_t rtpTimestamp = (static_cast<uint32_t>(data[4]) << 24) |
+                                  (static_cast<uint32_t>(data[5]) << 16) |
+                                  (static_cast<uint32_t>(data[6]) << 8) |
+                                  static_cast<uint32_t>(data[7]);
     const uint8_t* payload = data + ProtocolLimits::RTP_HEADER_BYTES;
-    size_t payloadSize = size - ProtocolLimits::RTP_HEADER_BYTES;
+    const size_t payloadSize = size - ProtocolLimits::RTP_HEADER_BYTES;
 
-    if (frameRejected_) {
-        if (rtpTimestamp == currentFrameTimestamp_) return;
-        frameRejected_ = false;
-    }
-
+    if (frameRejected_ && rtpTimestamp == currentFrameTimestamp_) return;
     if (hasFrameData_ && rtpTimestamp != currentFrameTimestamp_) {
-        DispatchAssembledFrame();
+        if (isFrameCorrupted_) {
+            ClearVideoAssembly();
+        } else {
+            RejectCurrentVideoFrame();
+        }
     }
-
+    frameRejected_ = false;
     currentFrameTimestamp_ = rtpTimestamp;
     hasFrameData_ = true;
 
     if (isFrameCorrupted_) {
-        if (marker) {
-            DispatchAssembledFrame();
-        }
+        if (marker) DispatchAssembledFrame();
         return;
     }
 
-    uint8_t nalType = (payload[0] >> 1) & 0x3F;
-    if (framePacketCount_ == ProtocolLimits::RTP_SEQUENCE_WINDOW || (nalType == 49 && payloadSize < 4)) {
+    const uint8_t nalType = Hevc::NalType(payload[0]);
+    if (framePacketCount_ == ProtocolLimits::RTP_SEQUENCE_WINDOW || payloadSize < 3 ||
+        (payload[0] & 0x81) != 0 || (payload[1] & 0xf8) != 0 || (payload[1] & 7) == 0) {
         RejectCurrentVideoFrame();
         return;
     }
     ++framePacketCount_;
 
-    if (nalType == 49) {
-        uint8_t payloadHdr0 = payload[0];
-        uint8_t payloadHdr1 = payload[1];
-        uint8_t fuHeader = payload[2];
-        bool isStart = (fuHeader & 0x80) != 0;
-        bool isEnd = (fuHeader & 0x40) != 0;
-        uint8_t originalNalType = fuHeader & 0x3F;
-
-        if (isStart) {
-            fuBuffer_.clear();
-            fuBuffer_.push_back(0);
-            fuBuffer_.push_back(0);
-            fuBuffer_.push_back(0);
-            fuBuffer_.push_back(1);
-            uint8_t reconstructedHdr0 = (payloadHdr0 & 0x81) | (originalNalType << 1);
-            uint8_t reconstructedHdr1 = payloadHdr1;
-            fuBuffer_.push_back(reconstructedHdr0);
-            fuBuffer_.push_back(reconstructedHdr1);
+    if (nalType == Hevc::FU) {
+        if (payloadSize < 4) {
+            RejectCurrentVideoFrame();
+            return;
         }
 
-        if (!fuBuffer_.empty()) {
-            fuBuffer_.insert(fuBuffer_.end(), payload + 3, payload + payloadSize);
-            if (isEnd) {
-                assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), fuBuffer_.begin(), fuBuffer_.end());
-                fuBuffer_.clear();
-            }
+        const uint8_t fuHeader = payload[2];
+        const bool start = (fuHeader & 0x80) != 0;
+        const bool end = (fuHeader & 0x40) != 0;
+        const uint8_t originalType = fuHeader & 0x3f;
+        const auto header = static_cast<uint8_t>((payload[0] & 0x81) | (originalType << 1));
+        if (originalType >= 48 || (start && end) || (marker && !end) ||
+            start != fuBuffer_.empty()) {
+            RejectCurrentVideoFrame();
+            return;
+        }
+
+        if (start) {
+            fuBuffer_.assign(Hevc::START_CODE.begin(), Hevc::START_CODE.end());
+            fuBuffer_.push_back(header);
+            fuBuffer_.push_back(payload[1]);
+        } else if (fuBuffer_[Hevc::START_CODE.size()] != header ||
+                   fuBuffer_[Hevc::START_CODE.size() + 1] != payload[1]) {
+            RejectCurrentVideoFrame();
+            return;
+        }
+        fuBuffer_.insert(fuBuffer_.end(), payload + 3, payload + payloadSize);
+        if (end) {
+            assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), fuBuffer_.begin(), fuBuffer_.end());
+            fuBuffer_.clear();
         }
     } else {
-        assembledFrameBuffer_.push_back(0);
-        assembledFrameBuffer_.push_back(0);
-        assembledFrameBuffer_.push_back(0);
-        assembledFrameBuffer_.push_back(1);
+        if (nalType >= 48 || !fuBuffer_.empty()) {
+            RejectCurrentVideoFrame();
+            return;
+        }
+        assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), Hevc::START_CODE.begin(), Hevc::START_CODE.end());
         assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), payload, payload + payloadSize);
     }
 
-    if (marker) {
-        DispatchAssembledFrame();
-    }
+    if (marker) DispatchAssembledFrame();
 }
 
 void WebRTCClient::RejectCurrentVideoFrame() {
     frameRejected_ = true;
-    framePacketCount_ = 0;
-    assembledFrameBuffer_.clear();
-    fuBuffer_.clear();
-    hasFrameData_ = false;
-    receivedSpsPps_ = false;
+    ClearVideoAssembly();
+    hevcRecovery_ = {};
 
     const auto now = std::chrono::steady_clock::now();
     if (!waitingForIDR_) {
@@ -399,23 +384,6 @@ void WebRTCClient::RejectCurrentVideoFrame() {
         lastIdrRequestTime_ = now;
         RequestIDR();
     }
-}
-
-bool WebRTCClient::ContainsKeyframeNal() const {
-    const uint8_t* buf = assembledFrameBuffer_.data();
-    size_t bufSize = assembledFrameBuffer_.size();
-    for (size_t i = 0; i + 4 < bufSize; ++i) {
-        if (buf[i] == 0 && buf[i + 1] == 0 && ((buf[i + 2] == 1) || (buf[i + 2] == 0 && buf[i + 3] == 1))) {
-            size_t typeIdx = (buf[i + 2] == 1) ? (i + 3) : (i + 4);
-            if (typeIdx < bufSize) {
-                uint8_t nType = (buf[typeIdx] >> 1) & 0x3F;
-                if (nType == 19 || nType == 20 || nType == 32 || nType == 33 || nType == 34) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
 }
 
 void WebRTCClient::Shutdown() noexcept {
@@ -439,15 +407,13 @@ void WebRTCClient::CloseSession() noexcept {
     hasExpectedSeq_ = false;
     nextExpectedSeq_ = 0;
 
-    assembledFrameBuffer_.clear();
-    fuBuffer_.clear();
-    hasFrameData_ = false;
-    receivedSpsPps_ = false;
+    ClearVideoAssembly();
+    hevcRecovery_ = {};
     isFrameCorrupted_ = false;
-    waitingForIDR_ = false;
+    waitingForIDR_ = true;
+    waitingForIDRSince_ = std::chrono::steady_clock::now();
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
-    framePacketCount_ = 0;
     frameRejected_ = false;
     networkMetrics_ = {};
     periodReceivedPackets_ = 0;
@@ -590,7 +556,7 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
 void WebRTCClient::NotifyFrameDropped() {
     waitingForIDR_ = true;
     waitingForIDRSince_ = std::chrono::steady_clock::now();
-    receivedSpsPps_ = false;
+    hevcRecovery_ = {};
     isFrameCorrupted_ = true;
     std::cerr << "[WebRTC QUEUE DROP] Frame dropped -> waiting for IDR" << std::endl;
     RequestIDR();

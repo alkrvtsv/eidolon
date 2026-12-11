@@ -14,6 +14,7 @@ eidolon/
 │   │   ├── input
 │   │   │   └── input_handler.h
 │   │   ├── network
+│   │   │   ├── hevc_recovery.h
 │   │   │   └── webrtc_client.h
 │   │   └── renderer
 │   │       ├── d3d11_renderer.h
@@ -449,10 +450,223 @@ private:
 
 ```
 
-11. *client/include/network/webrtc_client.h*
+11. *client/include/network/hevc_recovery.h*
 ```
 #pragma once
 
+#include "protocol.h"
+#include <algorithm>
+#include <array>
+#include <vector>
+
+namespace Hevc {
+
+inline constexpr uint8_t IDR_W_RADL = 19;
+inline constexpr uint8_t IDR_N_LP = 20;
+inline constexpr uint8_t VPS = 32;
+inline constexpr uint8_t SPS = 33;
+inline constexpr uint8_t PPS = 34;
+inline constexpr uint8_t AUD = 35;
+inline constexpr uint8_t FU = 49;
+inline constexpr std::array<uint8_t, 4> START_CODE{0, 0, 0, 1};
+
+inline uint8_t NalType(uint8_t header) noexcept {
+    return (header >> 1) & 0x3f;
+}
+
+class RbspReader {
+public:
+    explicit RbspReader(std::span<const uint8_t> bytes) noexcept : bytes_(bytes) {}
+
+    std::optional<uint32_t> Read(unsigned count) noexcept {
+        uint32_t value = 0;
+        for (unsigned index = 0; index < count; ++index) {
+            if (bitsLeft_ == 0 && !ReadByte()) return std::nullopt;
+            value = (value << 1) | ((byte_ >> --bitsLeft_) & 1);
+        }
+        return value;
+    }
+
+    bool Skip(unsigned count) noexcept {
+        while (count > 8) {
+            if (!Read(8)) return false;
+            count -= 8;
+        }
+        return Read(count).has_value();
+    }
+
+    std::optional<uint32_t> ReadId(uint32_t limit) noexcept {
+        unsigned zeros = 0;
+        for (;;) {
+            const auto bit = Read(1);
+            if (!bit) return std::nullopt;
+            if (*bit != 0) break;
+            if ((uint32_t{1} << ++zeros) > limit) return std::nullopt;
+        }
+        const auto suffix = Read(zeros);
+        if (!suffix) return std::nullopt;
+        const auto value = (uint32_t{1} << zeros) - 1 + *suffix;
+        return value < limit ? std::optional{value} : std::nullopt;
+    }
+
+private:
+    bool ReadByte() noexcept {
+        if (offset_ == bytes_.size()) return false;
+        byte_ = bytes_[offset_++];
+        if (zeroBytes_ == 2 && byte_ == 3) {
+            if (offset_ == bytes_.size() || bytes_[offset_] > 3) return false;
+            zeroBytes_ = 0;
+            byte_ = bytes_[offset_++];
+        }
+        zeroBytes_ = byte_ == 0 ? (std::min)(zeroBytes_ + 1, 2u) : 0;
+        bitsLeft_ = 8;
+        return true;
+    }
+
+    std::span<const uint8_t> bytes_;
+    size_t offset_{0};
+    unsigned zeroBytes_{0};
+    unsigned bitsLeft_{0};
+    uint8_t byte_{0};
+};
+
+class Recovery {
+public:
+    bool Prepare(std::vector<uint8_t>& accessUnit) {
+        constexpr unsigned NAL_HEADER_SIZE = 2;
+        if (accessUnit.size() > ProtocolLimits::VIDEO_FRAME_BYTES) return false;
+        std::optional<uint32_t> pictureId;
+        uint8_t pictureType = 0;
+        bool hasOtherPicture = false;
+        size_t prefixOffset = 0;
+        ++unitNumber_;
+
+        const auto bytes = std::span<const uint8_t>{accessUnit};
+        size_t start = 0;
+        while (start < bytes.size()) {
+            if (bytes.size() - start <= START_CODE.size() + NAL_HEADER_SIZE) return false;
+            const auto header = start + START_CODE.size();
+            const auto boundary = std::search(bytes.begin() + header + NAL_HEADER_SIZE, bytes.end(),
+                                              START_CODE.begin(), START_CODE.end());
+            const auto end = static_cast<size_t>(boundary - bytes.begin());
+            if (end <= header + NAL_HEADER_SIZE) return false;
+
+            const auto type = NalType(bytes[header]);
+            RbspReader rbsp(bytes.subspan(header + NAL_HEADER_SIZE, end - header - NAL_HEADER_SIZE));
+            if (type >= VPS && type <= PPS) {
+                if (pictureId || hasOtherPicture || !StoreParameterSet(type, rbsp, bytes.subspan(start, end - start), start)) {
+                    return false;
+                }
+            } else if (type == IDR_W_RADL || type == IDR_N_LP) {
+                const auto firstSlice = rbsp.Read(1);
+                if (!firstSlice || *firstSlice != static_cast<unsigned>(!pictureId) || !rbsp.Skip(1) ||
+                    hasOtherPicture || (pictureId && pictureType != type)) return false;
+                const auto id = rbsp.ReadId(static_cast<uint32_t>(pps_.size()));
+                if (!id || (pictureId && pictureId != id) || !rbsp.Skip(8)) return false;
+                pictureId = id;
+                pictureType = type;
+            } else if (type < VPS) {
+                hasOtherPicture = true;
+                if (pictureId) return false;
+            } else if (type == AUD && start == 0) {
+                prefixOffset = end;
+            }
+            start = end;
+        }
+        if (!pictureId) return false;
+
+        const auto& pps = pps_[*pictureId];
+        if (pps.bytes.empty()) return false;
+        const auto& sps = sps_[pps.parentId];
+        if (sps.bytes.empty()) return false;
+        const auto& vps = vps_[sps.parentId];
+        if (vps.bytes.empty()) return false;
+        if (vps.unit == unitNumber_ && sps.unit == unitNumber_ && pps.unit == unitNumber_ &&
+            vps.offset < sps.offset && sps.offset < pps.offset) return true;
+
+        const size_t prefixSize = vps.bytes.size() + sps.bytes.size() + pps.bytes.size();
+        if (prefixSize > ProtocolLimits::VIDEO_FRAME_BYTES - accessUnit.size()) return false;
+        std::vector<uint8_t> recoveryUnit;
+        recoveryUnit.reserve(prefixSize + accessUnit.size());
+        const auto prefixPosition = accessUnit.begin() + prefixOffset;
+        recoveryUnit.insert(recoveryUnit.end(), accessUnit.begin(), prefixPosition);
+        for (const auto* parameterSet : {&vps, &sps, &pps}) {
+            recoveryUnit.insert(recoveryUnit.end(), parameterSet->bytes.begin(), parameterSet->bytes.end());
+        }
+        recoveryUnit.insert(recoveryUnit.end(), prefixPosition, accessUnit.end());
+        accessUnit.swap(recoveryUnit);
+        return true;
+    }
+
+private:
+    struct ParameterSet {
+        std::vector<uint8_t> bytes;
+        uint32_t parentId{0};
+        uint64_t unit{0};
+        size_t offset{0};
+    };
+
+    bool Save(ParameterSet& parameterSet, uint32_t parentId, std::span<const uint8_t> nal, size_t offset) {
+        const auto remaining = cachedBytes_ - parameterSet.bytes.size();
+        if (nal.size() > ProtocolLimits::VIDEO_FRAME_BYTES - remaining) return false;
+        std::vector<uint8_t>(nal.begin(), nal.end()).swap(parameterSet.bytes);
+        parameterSet.parentId = parentId;
+        parameterSet.unit = unitNumber_;
+        parameterSet.offset = offset;
+        cachedBytes_ = remaining + nal.size();
+        return true;
+    }
+
+    bool StoreParameterSet(uint8_t type, RbspReader& rbsp, std::span<const uint8_t> nal, size_t offset) {
+        if (type == VPS) {
+            const auto id = rbsp.Read(4);
+            return id && Save(vps_[*id], 0, nal, offset);
+        }
+        if (type == SPS) {
+            const auto vpsId = rbsp.Read(4);
+            const auto subLayers = rbsp.Read(3);
+            if (!vpsId || !subLayers || *subLayers > 6 || !rbsp.Skip(1) ||
+                !SkipProfileTierLevel(rbsp, *subLayers)) return false;
+            const auto id = rbsp.ReadId(static_cast<uint32_t>(sps_.size()));
+            return id && Save(sps_[*id], *vpsId, nal, offset);
+        }
+        const auto id = rbsp.ReadId(static_cast<uint32_t>(pps_.size()));
+        const auto spsId = rbsp.ReadId(static_cast<uint32_t>(sps_.size()));
+        return id && spsId && Save(pps_[*id], *spsId, nal, offset);
+    }
+
+    static bool SkipProfileTierLevel(RbspReader& rbsp, uint32_t subLayers) noexcept {
+        if (!rbsp.Skip(96)) return false;
+        std::array<uint32_t, 6> flags{};
+        for (uint32_t layer = 0; layer < subLayers; ++layer) {
+            const auto flag = rbsp.Read(2);
+            if (!flag) return false;
+            flags[layer] = *flag;
+        }
+        if (subLayers != 0 && !rbsp.Skip(2 * (8 - subLayers))) return false;
+        for (uint32_t layer = 0; layer < subLayers; ++layer) {
+            if (((flags[layer] & 2) != 0 && !rbsp.Skip(88)) ||
+                ((flags[layer] & 1) != 0 && !rbsp.Skip(8))) return false;
+        }
+        return true;
+    }
+
+    std::array<ParameterSet, 16> vps_;
+    std::array<ParameterSet, 16> sps_;
+    std::array<ParameterSet, 64> pps_;
+    size_t cachedBytes_{0};
+    uint64_t unitNumber_{0};
+};
+
+}
+
+```
+
+12. *client/include/network/webrtc_client.h*
+```
+#pragma once
+
+#include "network/hevc_recovery.h"
 #include "protocol.h"
 #include "session_execution.h"
 #include <rtc/rtc.hpp>
@@ -513,6 +727,7 @@ private:
     void DrainReorderBuffer();
     void ProcessOrderedPacket(const uint8_t* data, size_t size);
     void RejectCurrentVideoFrame();
+    void ClearVideoAssembly() noexcept;
     void DispatchAssembledFrame();
     void CheckAndSendFeedback();
     void HandleSignalingMessage(const std::string& msg);
@@ -521,7 +736,6 @@ private:
     void RecreatePeerConnection();
     void RequestIDR();
     void SendNack(uint16_t firstSeq, uint16_t count);
-    bool ContainsKeyframeNal() const;
 
     static bool SequenceLessThan(uint16_t s1, uint16_t s2) noexcept {
         return static_cast<int16_t>(s1 - s2) < 0;
@@ -563,9 +777,9 @@ private:
     std::size_t framePacketCount_{0};
     bool frameRejected_{false};
     bool hasFrameData_{false};
-    bool receivedSpsPps_{false};
+    Hevc::Recovery hevcRecovery_;
     bool isFrameCorrupted_{false};
-    bool waitingForIDR_{false};
+    bool waitingForIDR_{true};
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
     std::chrono::steady_clock::time_point waitingForIDRSince_{};
@@ -589,7 +803,7 @@ private:
 
 ```
 
-12. *client/include/renderer/d3d11_renderer.h*
+13. *client/include/renderer/d3d11_renderer.h*
 ```
 #pragma once
 
@@ -741,7 +955,7 @@ private:
 
 ```
 
-13. *client/include/renderer/video_renderer.h*
+14. *client/include/renderer/video_renderer.h*
 ```
 #pragma once
 
@@ -768,7 +982,7 @@ public:
 };
 ```
 
-14. *client/src/main.cpp*
+15. *client/src/main.cpp*
 ```
 #include "protocol.h"
 #include "rtc_send.h"
@@ -1417,7 +1631,7 @@ int main(int argc, char* argv[]) try {
 
 ```
 
-15. *client/src/audio/sdl_opus_player.cpp*
+16. *client/src/audio/sdl_opus_player.cpp*
 ```
 #include "audio/sdl_opus_player.h"
 #include <chrono>
@@ -1533,7 +1747,7 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
 
 ```
 
-16. *client/src/decoder/ffmpeg_d3d11va_decoder.cpp*
+17. *client/src/decoder/ffmpeg_d3d11va_decoder.cpp*
 ```
 #include "decoder/ffmpeg_d3d11va_decoder.h"
 #include <algorithm>
@@ -1804,7 +2018,7 @@ DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, 
 
 ```
 
-17. *client/src/input/input_handler.cpp*
+18. *client/src/input/input_handler.cpp*
 ```
 #include "input/input_handler.h"
 #include <algorithm>
@@ -2176,7 +2390,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
 
 ```
 
-18. *client/src/network/webrtc_client.cpp*
+19. *client/src/network/webrtc_client.cpp*
 ```
 #include "network/webrtc_client.h"
 #include "rtc_send.h"
@@ -2186,6 +2400,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
 
 WebRTCClient::WebRTCClient() {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
+    waitingForIDRSince_ = lastFeedbackTime_;
 }
 
 WebRTCClient::~WebRTCClient() noexcept {
@@ -2400,7 +2615,7 @@ void WebRTCClient::DrainReorderBuffer() {
                 isFrameCorrupted_ = true;
                 waitingForIDR_ = true;
                 waitingForIDRSince_ = now;
-                receivedSpsPps_ = false;
+                hevcRecovery_ = {};
                 fuBuffer_.clear();
                 hasGapDetected_ = false;
 
@@ -2433,139 +2648,123 @@ void WebRTCClient::DrainReorderBuffer() {
     }
 }
 
-void WebRTCClient::DispatchAssembledFrame() {
-    framePacketCount_ = 0;
-    if (!assembledFrameBuffer_.empty() && !isFrameCorrupted_) {
-        if (waitingForIDR_) {
-            if (ContainsKeyframeNal()) {
-                waitingForIDR_ = false;
-                std::cout << "[WebRTC] IDR received, resuming decode" << std::endl;
-            } else {
-                auto now = std::chrono::steady_clock::now();
-                auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - waitingForIDRSince_).count();
-                if (waitMs >= kIdrWaitSafetyMs) {
-                    waitingForIDRSince_ = now;
-                    RequestIDR();
-                }
-                assembledFrameBuffer_.clear();
-                fuBuffer_.clear();
-                hasFrameData_ = false;
-                return;
-            }
-        }
-
-        if (!receivedSpsPps_) {
-            const uint8_t* buf = assembledFrameBuffer_.data();
-            size_t bufSize = assembledFrameBuffer_.size();
-            for (size_t i = 0; i + 4 < bufSize; ++i) {
-                if (buf[i] == 0 && buf[i + 1] == 0 && ((buf[i + 2] == 1) || (buf[i + 2] == 0 && buf[i + 3] == 1))) {
-                    size_t typeIdx = (buf[i + 2] == 1) ? (i + 3) : (i + 4);
-                    if (typeIdx < bufSize) {
-                        uint8_t nType = (buf[typeIdx] >> 1) & 0x3F;
-                        if (nType == 32 || nType == 33 || nType == 34) {
-                            receivedSpsPps_ = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (receivedSpsPps_ && videoCallback_) {
-            uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
-            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
-        }
-    }
-
+void WebRTCClient::ClearVideoAssembly() noexcept {
     assembledFrameBuffer_.clear();
     fuBuffer_.clear();
     hasFrameData_ = false;
+    framePacketCount_ = 0;
+}
+
+void WebRTCClient::DispatchAssembledFrame() {
+    if (!fuBuffer_.empty()) {
+        RejectCurrentVideoFrame();
+        return;
+    }
+    if (!assembledFrameBuffer_.empty() && !isFrameCorrupted_) {
+        if (waitingForIDR_) {
+            if (!hevcRecovery_.Prepare(assembledFrameBuffer_)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - waitingForIDRSince_ >= std::chrono::milliseconds(kIdrWaitSafetyMs)) {
+                    waitingForIDRSince_ = now;
+                    RequestIDR();
+                }
+                ClearVideoAssembly();
+                return;
+            }
+            hevcRecovery_ = {};
+            waitingForIDR_ = false;
+            std::cout << "[WebRTC] Complete IDR received, resuming decode" << std::endl;
+        }
+        if (videoCallback_) {
+            const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
+            videoCallback_(assembledFrameBuffer_.data(), assembledFrameBuffer_.size(), captureTsUs, networkMetrics_);
+        }
+    }
+    ClearVideoAssembly();
     isFrameCorrupted_ = false;
 }
 
 void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
-    bool marker = (data[1] & 0x80) != 0;
-    uint32_t rtpTimestamp = (static_cast<uint32_t>(data[4]) << 24) |
-                            (static_cast<uint32_t>(data[5]) << 16) |
-                            (static_cast<uint32_t>(data[6]) << 8) |
-                            static_cast<uint32_t>(data[7]);
-
+    const bool marker = (data[1] & 0x80) != 0;
+    const uint32_t rtpTimestamp = (static_cast<uint32_t>(data[4]) << 24) |
+                                  (static_cast<uint32_t>(data[5]) << 16) |
+                                  (static_cast<uint32_t>(data[6]) << 8) |
+                                  static_cast<uint32_t>(data[7]);
     const uint8_t* payload = data + ProtocolLimits::RTP_HEADER_BYTES;
-    size_t payloadSize = size - ProtocolLimits::RTP_HEADER_BYTES;
+    const size_t payloadSize = size - ProtocolLimits::RTP_HEADER_BYTES;
 
-    if (frameRejected_) {
-        if (rtpTimestamp == currentFrameTimestamp_) return;
-        frameRejected_ = false;
-    }
-
+    if (frameRejected_ && rtpTimestamp == currentFrameTimestamp_) return;
     if (hasFrameData_ && rtpTimestamp != currentFrameTimestamp_) {
-        DispatchAssembledFrame();
+        if (isFrameCorrupted_) {
+            ClearVideoAssembly();
+        } else {
+            RejectCurrentVideoFrame();
+        }
     }
-
+    frameRejected_ = false;
     currentFrameTimestamp_ = rtpTimestamp;
     hasFrameData_ = true;
 
     if (isFrameCorrupted_) {
-        if (marker) {
-            DispatchAssembledFrame();
-        }
+        if (marker) DispatchAssembledFrame();
         return;
     }
 
-    uint8_t nalType = (payload[0] >> 1) & 0x3F;
-    if (framePacketCount_ == ProtocolLimits::RTP_SEQUENCE_WINDOW || (nalType == 49 && payloadSize < 4)) {
+    const uint8_t nalType = Hevc::NalType(payload[0]);
+    if (framePacketCount_ == ProtocolLimits::RTP_SEQUENCE_WINDOW || payloadSize < 3 ||
+        (payload[0] & 0x81) != 0 || (payload[1] & 0xf8) != 0 || (payload[1] & 7) == 0) {
         RejectCurrentVideoFrame();
         return;
     }
     ++framePacketCount_;
 
-    if (nalType == 49) {
-        uint8_t payloadHdr0 = payload[0];
-        uint8_t payloadHdr1 = payload[1];
-        uint8_t fuHeader = payload[2];
-        bool isStart = (fuHeader & 0x80) != 0;
-        bool isEnd = (fuHeader & 0x40) != 0;
-        uint8_t originalNalType = fuHeader & 0x3F;
-
-        if (isStart) {
-            fuBuffer_.clear();
-            fuBuffer_.push_back(0);
-            fuBuffer_.push_back(0);
-            fuBuffer_.push_back(0);
-            fuBuffer_.push_back(1);
-            uint8_t reconstructedHdr0 = (payloadHdr0 & 0x81) | (originalNalType << 1);
-            uint8_t reconstructedHdr1 = payloadHdr1;
-            fuBuffer_.push_back(reconstructedHdr0);
-            fuBuffer_.push_back(reconstructedHdr1);
+    if (nalType == Hevc::FU) {
+        if (payloadSize < 4) {
+            RejectCurrentVideoFrame();
+            return;
         }
 
-        if (!fuBuffer_.empty()) {
-            fuBuffer_.insert(fuBuffer_.end(), payload + 3, payload + payloadSize);
-            if (isEnd) {
-                assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), fuBuffer_.begin(), fuBuffer_.end());
-                fuBuffer_.clear();
-            }
+        const uint8_t fuHeader = payload[2];
+        const bool start = (fuHeader & 0x80) != 0;
+        const bool end = (fuHeader & 0x40) != 0;
+        const uint8_t originalType = fuHeader & 0x3f;
+        const auto header = static_cast<uint8_t>((payload[0] & 0x81) | (originalType << 1));
+        if (originalType >= 48 || (start && end) || (marker && !end) ||
+            start != fuBuffer_.empty()) {
+            RejectCurrentVideoFrame();
+            return;
+        }
+
+        if (start) {
+            fuBuffer_.assign(Hevc::START_CODE.begin(), Hevc::START_CODE.end());
+            fuBuffer_.push_back(header);
+            fuBuffer_.push_back(payload[1]);
+        } else if (fuBuffer_[Hevc::START_CODE.size()] != header ||
+                   fuBuffer_[Hevc::START_CODE.size() + 1] != payload[1]) {
+            RejectCurrentVideoFrame();
+            return;
+        }
+        fuBuffer_.insert(fuBuffer_.end(), payload + 3, payload + payloadSize);
+        if (end) {
+            assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), fuBuffer_.begin(), fuBuffer_.end());
+            fuBuffer_.clear();
         }
     } else {
-        assembledFrameBuffer_.push_back(0);
-        assembledFrameBuffer_.push_back(0);
-        assembledFrameBuffer_.push_back(0);
-        assembledFrameBuffer_.push_back(1);
+        if (nalType >= 48 || !fuBuffer_.empty()) {
+            RejectCurrentVideoFrame();
+            return;
+        }
+        assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), Hevc::START_CODE.begin(), Hevc::START_CODE.end());
         assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), payload, payload + payloadSize);
     }
 
-    if (marker) {
-        DispatchAssembledFrame();
-    }
+    if (marker) DispatchAssembledFrame();
 }
 
 void WebRTCClient::RejectCurrentVideoFrame() {
     frameRejected_ = true;
-    framePacketCount_ = 0;
-    assembledFrameBuffer_.clear();
-    fuBuffer_.clear();
-    hasFrameData_ = false;
-    receivedSpsPps_ = false;
+    ClearVideoAssembly();
+    hevcRecovery_ = {};
 
     const auto now = std::chrono::steady_clock::now();
     if (!waitingForIDR_) {
@@ -2579,23 +2778,6 @@ void WebRTCClient::RejectCurrentVideoFrame() {
         lastIdrRequestTime_ = now;
         RequestIDR();
     }
-}
-
-bool WebRTCClient::ContainsKeyframeNal() const {
-    const uint8_t* buf = assembledFrameBuffer_.data();
-    size_t bufSize = assembledFrameBuffer_.size();
-    for (size_t i = 0; i + 4 < bufSize; ++i) {
-        if (buf[i] == 0 && buf[i + 1] == 0 && ((buf[i + 2] == 1) || (buf[i + 2] == 0 && buf[i + 3] == 1))) {
-            size_t typeIdx = (buf[i + 2] == 1) ? (i + 3) : (i + 4);
-            if (typeIdx < bufSize) {
-                uint8_t nType = (buf[typeIdx] >> 1) & 0x3F;
-                if (nType == 19 || nType == 20 || nType == 32 || nType == 33 || nType == 34) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
 }
 
 void WebRTCClient::Shutdown() noexcept {
@@ -2619,15 +2801,13 @@ void WebRTCClient::CloseSession() noexcept {
     hasExpectedSeq_ = false;
     nextExpectedSeq_ = 0;
 
-    assembledFrameBuffer_.clear();
-    fuBuffer_.clear();
-    hasFrameData_ = false;
-    receivedSpsPps_ = false;
+    ClearVideoAssembly();
+    hevcRecovery_ = {};
     isFrameCorrupted_ = false;
-    waitingForIDR_ = false;
+    waitingForIDR_ = true;
+    waitingForIDRSince_ = std::chrono::steady_clock::now();
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
-    framePacketCount_ = 0;
     frameRejected_ = false;
     networkMetrics_ = {};
     periodReceivedPackets_ = 0;
@@ -2770,7 +2950,7 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
 void WebRTCClient::NotifyFrameDropped() {
     waitingForIDR_ = true;
     waitingForIDRSince_ = std::chrono::steady_clock::now();
-    receivedSpsPps_ = false;
+    hevcRecovery_ = {};
     isFrameCorrupted_ = true;
     std::cerr << "[WebRTC QUEUE DROP] Frame dropped -> waiting for IDR" << std::endl;
     RequestIDR();
@@ -2787,7 +2967,7 @@ void WebRTCClient::RequestIDR() {
 
 ```
 
-19. *client/src/renderer/d3d11_renderer.cpp*
+20. *client/src/renderer/d3d11_renderer.cpp*
 ```
 #include "renderer/d3d11_renderer.h"
 #include <dxgi1_5.h>
@@ -3403,7 +3583,7 @@ HRESULT D3D11Renderer::RenderFrame(const DecodedFrame& frame, PerformanceMetrics
 
 ```
 
-20. *common/CMakeLists.txt*
+21. *common/CMakeLists.txt*
 ```
 add_library(eidolon_common INTERFACE)
 
@@ -3416,7 +3596,7 @@ target_link_libraries(eidolon_common INTERFACE
 )
 ```
 
-21. *common/include/mmcss.h*
+22. *common/include/mmcss.h*
 ```
 #pragma once
 
@@ -3455,7 +3635,7 @@ private:
 };
 ```
 
-22. *common/include/protocol.h*
+23. *common/include/protocol.h*
 ```
 #pragma once
 
@@ -3667,7 +3847,7 @@ inline bool IsValidCursorShape(const CursorShapeMessage& shape, std::size_t payl
 
 ```
 
-23. *common/include/rtc_send.h*
+24. *common/include/rtc_send.h*
 ```
 #pragma once
 
@@ -3703,7 +3883,7 @@ RtcSendResult TrySendRtc(Sender& sender, Payload&& payload, const char* operatio
 
 ```
 
-24. *common/include/session_execution.h*
+25. *common/include/session_execution.h*
 ```
 #pragma once
 
@@ -3890,7 +4070,7 @@ void CloseSessionTransport(std::shared_ptr<Transport> transport) noexcept {
 
 ```
 
-25. *common/include/signaling_message.h*
+26. *common/include/signaling_message.h*
 ```
 #pragma once
 
@@ -3974,7 +4154,7 @@ inline void ApplyPendingIceCandidates(rtc::PeerConnection& connection, std::vect
 
 ```
 
-26. *common/include/spsc_queue.h*
+27. *common/include/spsc_queue.h*
 ```
 #pragma once
 
@@ -4065,7 +4245,7 @@ private:
 #endif
 ```
 
-27. *common/tests/protocol_format.cpp*
+28. *common/tests/protocol_format.cpp*
 ```
 #include "protocol.h"
 
@@ -4115,7 +4295,7 @@ static_assert(MatchesFormat(NackMessage{MessageType::NackRequest, 0xFFFF, 64},
 
 ```
 
-28. *host/CMakeLists.txt*
+29. *host/CMakeLists.txt*
 ```
 find_package(LibDataChannel CONFIG REQUIRED)
 find_package(Opus CONFIG REQUIRED)
@@ -4156,7 +4336,7 @@ target_link_libraries(eidolon_host PRIVATE
 )
 ```
 
-29. *host/include/audio/audio_capturer.h*
+30. *host/include/audio/audio_capturer.h*
 ```
 #pragma once
 
@@ -4177,7 +4357,7 @@ public:
 };
 ```
 
-30. *host/include/audio/wasapi_opus_capturer.h*
+31. *host/include/audio/wasapi_opus_capturer.h*
 ```
 #pragma once
 
@@ -4248,7 +4428,7 @@ private:
 
 ```
 
-31. *host/include/capture/dxgi_capturer.h*
+32. *host/include/capture/dxgi_capturer.h*
 ```
 #pragma once
 
@@ -4321,7 +4501,7 @@ private:
 
 ```
 
-32. *host/include/capture/frame_capturer.h*
+33. *host/include/capture/frame_capturer.h*
 ```
 #pragma once
 
@@ -4357,7 +4537,7 @@ public:
 };
 ```
 
-33. *host/include/color_converter/color_converter.h*
+34. *host/include/color_converter/color_converter.h*
 ```
 #pragma once
 
@@ -4379,7 +4559,7 @@ public:
 };
 ```
 
-34. *host/include/color_converter/d3d11_video_processor.h*
+35. *host/include/color_converter/d3d11_video_processor.h*
 ```
 #pragma once
 
@@ -4425,7 +4605,7 @@ private:
 };
 ```
 
-35. *host/include/encoder/nvenc_encoder.h*
+36. *host/include/encoder/nvenc_encoder.h*
 ```
 #pragma once
 
@@ -4513,7 +4693,7 @@ private:
 
 ```
 
-36. *host/include/encoder/video_encoder.h*
+37. *host/include/encoder/video_encoder.h*
 ```
 #pragma once
 
@@ -4568,7 +4748,7 @@ public:
 
 ```
 
-37. *host/include/input/input_injector.h*
+38. *host/include/input/input_injector.h*
 ```
 #pragma once
 
@@ -4587,7 +4767,7 @@ public:
 };
 ```
 
-38. *host/include/input/windows_input_injector.h*
+39. *host/include/input/windows_input_injector.h*
 ```
 #pragma once
 
@@ -4615,7 +4795,7 @@ private:
 
 ```
 
-39. *host/include/network/signaling_client.h*
+40. *host/include/network/signaling_client.h*
 ```
 #pragma once
 
@@ -4652,7 +4832,7 @@ private:
 
 ```
 
-40. *host/include/network/webrtc_streamer.h*
+41. *host/include/network/webrtc_streamer.h*
 ```
 #pragma once
 
@@ -4761,7 +4941,7 @@ private:
 
 ```
 
-41. *host/src/main.cpp*
+42. *host/src/main.cpp*
 ```
 #include "protocol.h"
 #include "mmcss.h"
@@ -5233,7 +5413,7 @@ int main() {
 
 ```
 
-42. *host/src/audio/wasapi_opus_capturer.cpp*
+43. *host/src/audio/wasapi_opus_capturer.cpp*
 ```
 #include "audio/wasapi_opus_capturer.h"
 #include "protocol.h"
@@ -5680,7 +5860,7 @@ void WasapiOpusCapturer::Stop() noexcept {
 
 ```
 
-43. *host/src/capture/dxgi_capturer.cpp*
+44. *host/src/capture/dxgi_capturer.cpp*
 ```
 #include "capture/dxgi_capturer.h"
 #include <iostream>
@@ -5990,7 +6170,7 @@ void DXGICapturer::ProcessCursor(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
 
 ```
 
-44. *host/src/color_converter/d3d11_video_processor.cpp*
+45. *host/src/color_converter/d3d11_video_processor.cpp*
 ```
 #include "color_converter/d3d11_video_processor.h"
 #include <iostream>
@@ -6296,7 +6476,7 @@ bool D3D11VideoProcessorConverter::ConvertTo(ID3D11Texture2D* pInputTexture, ID3
 
 ```
 
-45. *host/src/encoder/nvenc_encoder.cpp*
+46. *host/src/encoder/nvenc_encoder.cpp*
 ```
 #include "encoder/nvenc_encoder.h"
 #include <algorithm>
@@ -6842,7 +7022,7 @@ EncodeResult NVENCEncoder::EncodeFrame(ID3D11Texture2D* texture, bool forceIDR) 
 
 ```
 
-46. *host/src/input/windows_input_injector.cpp*
+47. *host/src/input/windows_input_injector.cpp*
 ```
 #include "input/windows_input_injector.h"
 #include <chrono>
@@ -6981,7 +7161,7 @@ void WindowsInputInjector::ReleaseAll() noexcept {
 
 ```
 
-47. *host/src/network/signaling_client.cpp*
+48. *host/src/network/signaling_client.cpp*
 ```
 #include "network/signaling_client.h"
 #include "rtc_send.h"
@@ -7048,7 +7228,7 @@ void SignalingClient::SendText(const std::string& message) {
 
 ```
 
-48. *host/src/network/webrtc_streamer.cpp*
+49. *host/src/network/webrtc_streamer.cpp*
 ```
 #include "network/webrtc_streamer.h"
 #include "rtc_send.h"
@@ -7543,7 +7723,7 @@ void WebRTCStreamer::SendCursorPosition(const CursorPositionMessage& pos) {
 
 ```
 
-49. *signaling/main.py*
+50. *signaling/main.py*
 ```
 import asyncio
 import json
@@ -7677,12 +7857,12 @@ if __name__ == "__main__":
 
 ```
 
-50. *signaling/requirements.txt*
+51. *signaling/requirements.txt*
 ```
 websockets>=12.0
 ```
 
-51. *signaling/config/server.json*
+52. *signaling/config/server.json*
 ```
 {
     "host": "0.0.0.0",
@@ -7692,7 +7872,7 @@ websockets>=12.0
 
 ```
 
-52. *third_party/nvenc/include/nvEncodeAPI.h*
+53. *third_party/nvenc/include/nvEncodeAPI.h*
 ```
 [Содержимое файла пропущено по условию]
 ```

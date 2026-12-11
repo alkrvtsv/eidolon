@@ -1,5 +1,6 @@
 #pragma once
 
+#include "network/hevc_recovery.h"
 #include "protocol.h"
 #include "session_execution.h"
 #include <rtc/rtc.hpp>
@@ -60,6 +61,7 @@ private:
     void DrainReorderBuffer();
     void ProcessOrderedPacket(const uint8_t* data, size_t size);
     void RejectCurrentVideoFrame();
+    void ClearVideoAssembly() noexcept;
     void DispatchAssembledFrame();
     void CheckAndSendFeedback();
     void HandleSignalingMessage(const std::string& msg);
@@ -68,7 +70,6 @@ private:
     void RecreatePeerConnection();
     void RequestIDR();
     void SendNack(uint16_t firstSeq, uint16_t count);
-    bool ContainsKeyframeNal() const;
 
     static bool SequenceLessThan(uint16_t s1, uint16_t s2) noexcept {
         return static_cast<int16_t>(s1 - s2) < 0;
@@ -110,9 +111,9 @@ private:
     std::size_t framePacketCount_{0};
     bool frameRejected_{false};
     bool hasFrameData_{false};
-    bool receivedSpsPps_{false};
+    Hevc::Recovery hevcRecovery_;
     bool isFrameCorrupted_{false};
-    bool waitingForIDR_{false};
+    bool waitingForIDR_{true};
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
     std::chrono::steady_clock::time_point waitingForIDRSince_{};
