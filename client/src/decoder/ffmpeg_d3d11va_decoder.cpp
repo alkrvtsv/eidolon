@@ -2,8 +2,15 @@
 #include <algorithm>
 #include <limits>
 #include <iostream>
+#include <memory>
 
 namespace {
+
+AVCodecParserContext* CreateFrameParser(AVCodecID codecId) noexcept {
+    auto* parser = av_parser_init(codecId);
+    if (parser) parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    return parser;
+}
 
 void LogAvError(const char* operation, int error) {
     char details[AV_ERROR_MAX_STRING_SIZE]{};
@@ -70,7 +77,7 @@ bool FFmpegD3D11VADecoder::Initialize(ID3D11Device* device, ID3D11DeviceContext*
         return false;
     }
 
-    parserContext_ = av_parser_init(codec_->id);
+    parserContext_ = CreateFrameParser(codec_->id);
     if (!parserContext_) {
         Shutdown();
         return false;
@@ -119,7 +126,7 @@ bool FFmpegD3D11VADecoder::Flush() noexcept {
     if (!codecContext_ || !codec_ || !parserContext_) {
         return false;
     }
-    auto* parser = av_parser_init(codec_->id);
+    auto* parser = CreateFrameParser(codec_->id);
     if (!parser) {
         std::cerr << "[Client FFmpeg] Failed to recreate HEVC parser\n";
         return false;
@@ -212,55 +219,34 @@ DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, 
         return ReportDecodeError("Decode input", AVERROR_INVALIDDATA);
     }
 
-    const uint8_t* parseData = paddedFrame.data();
-    int parseSize = static_cast<int>(size);
+    const auto inputSize = static_cast<int>(size);
+    uint8_t* frameData = nullptr;
+    int frameSize = 0;
+    const int consumed = av_parser_parse2(parserContext_, codecContext_, &frameData, &frameSize,
+                                         paddedFrame.data(), inputSize, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+    if (consumed < 0) return ReportDecodeError("av_parser_parse2", consumed);
+    if (consumed != inputSize || frameSize != inputSize || frameData != paddedFrame.data()) {
+        return ReportDecodeError("av_parser_parse2 complete frame", AVERROR_INVALIDDATA);
+    }
 
-    while (parseSize > 0) {
-        int parsedBytes = av_parser_parse2(
-            parserContext_,
-            codecContext_,
-            &packet_->data,
-            &packet_->size,
-            parseData,
-            parseSize,
-            AV_NOPTS_VALUE,
-            AV_NOPTS_VALUE,
-            0
-        );
-
-        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0) ||
-            packet_->size < 0 || (packet_->size > 0 && !packet_->data)) {
-            av_packet_unref(packet_);
-            const int error = parsedBytes == AVERROR(ENOMEM) ? parsedBytes : AVERROR_INVALIDDATA;
-            return ReportDecodeError("av_parser_parse2", error);
-        }
-
-        parseData += parsedBytes;
-        parseSize -= parsedBytes;
-
-        if (packet_->size == 0) {
-            continue;
-        }
-
-        int sendResult = avcodec_send_packet(codecContext_, packet_);
+    {
+        const std::unique_ptr<AVPacket, decltype(&av_packet_unref)> packetView(packet_, av_packet_unref);
+        packetView->data = frameData;
+        packetView->size = frameSize;
+        int sendResult = avcodec_send_packet(codecContext_, packetView.get());
         if (sendResult == AVERROR(EAGAIN)) {
             const int receiveResult = ReceiveFrames(render);
             if (receiveResult != AVERROR(EAGAIN)) {
-                av_packet_unref(packet_);
                 return ReportDecodeError("avcodec_receive_frame", receiveResult);
             }
-            sendResult = avcodec_send_packet(codecContext_, packet_);
+            sendResult = avcodec_send_packet(codecContext_, packetView.get());
         }
-        av_packet_unref(packet_);
         if (sendResult < 0) {
             return ReportDecodeError("avcodec_send_packet", sendResult);
         }
-
-        const int receiveResult = ReceiveFrames(render);
-        if (receiveResult != AVERROR(EAGAIN)) {
-            return ReportDecodeError("avcodec_receive_frame", receiveResult);
-        }
     }
 
-    return DecodeStatus::Accepted;
+    const int receiveResult = ReceiveFrames(render);
+    return receiveResult == AVERROR(EAGAIN) ?
+        DecodeStatus::Accepted : ReportDecodeError("avcodec_receive_frame", receiveResult);
 }
