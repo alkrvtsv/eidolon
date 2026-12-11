@@ -1016,6 +1016,7 @@ public:
 
 struct EncodedVideoPacket {
     std::vector<uint8_t> data;
+    std::chrono::steady_clock::time_point queuedAt{};
     uint64_t captureTimestampUs{0};
     uint64_t generation{0};
     bool startsGeneration{false};
@@ -1026,6 +1027,10 @@ struct EncodedVideoPacket {
 
 enum class VideoDecodeState { WaitingForIDR, Resetting, Decoding };
 static constexpr uint64_t INITIAL_VIDEO_GENERATION = 1;
+static constexpr size_t VIDEO_QUEUE_DEPTH_LIMIT = 6;
+static constexpr size_t VIDEO_QUEUE_CATCH_UP_DEPTH = 2;
+static constexpr unsigned MAX_CONSECUTIVE_PRESENT_SKIPS = 2;
+static constexpr auto VIDEO_QUEUE_AGE_LIMIT = std::chrono::milliseconds(50);
 
 static void EnableHighDPI() {
     typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
@@ -1231,8 +1236,12 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint64_t> lastRenderOutputMs{0};
     std::atomic<bool> renderFailed{false};
     std::atomic<uint64_t> recoveryGeneration{INITIAL_VIDEO_GENERATION};
-    std::atomic<uint64_t> rejectedRecoveryGeneration{0};
+    std::atomic<uint64_t> abandonedVideoGeneration{0};
     uint64_t activeDecodeGeneration = 0;
+    bool presentDecodedFrames = true;
+    bool presentedThisDecode = false;
+    bool presentationSlotReady = false;
+    std::chrono::steady_clock::time_point presentationDeadline{};
     uint32_t presentedFrames = 0;
 
     std::chrono::high_resolution_clock::time_point decodeStartTime;
@@ -1242,13 +1251,35 @@ int main(int argc, char* argv[]) try {
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
+        if (!presentDecodedFrames) return;
         auto decodeEndTime = std::chrono::high_resolution_clock::now();
         metrics.decodeTimeMs = std::chrono::duration<float, std::milli>(decodeEndTime - decodeStartTime).count();
 
         metrics.hostWidth = frame.width;
         metrics.hostHeight = frame.height;
 
+        const auto beforeWait = std::chrono::steady_clock::now();
+        if (beforeWait >= presentationDeadline) return;
+        metrics.waitLatencyMs = 0.0f;
+        if (!presentationSlotReady) {
+            const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                presentationDeadline - beforeWait).count();
+            const HRESULT waitStatus = renderer.WaitForFrameLatency(static_cast<DWORD>(waitMs));
+            if (FAILED(waitStatus)) {
+                std::cerr << "[Client D3D11] Frame latency wait failed: " << waitStatus << '\n';
+                renderFailed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            if (waitStatus != S_OK) return;
+            presentationSlotReady = true;
+            const auto afterWait = std::chrono::steady_clock::now();
+            metrics.waitLatencyMs = std::chrono::duration<float, std::milli>(afterWait - beforeWait).count();
+            if (afterWait >= presentationDeadline ||
+                activeDecodeGeneration != recoveryGeneration.load(std::memory_order_acquire)) return;
+        }
+
         auto t0 = std::chrono::high_resolution_clock::now();
+        presentationSlotReady = false;
         const HRESULT status = renderer.RenderFrame(frame, metrics);
         auto t1 = std::chrono::high_resolution_clock::now();
         metrics.renderTimeMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
@@ -1258,6 +1289,7 @@ int main(int argc, char* argv[]) try {
         }
         if (status != S_OK) return;
 
+        presentedThisDecode = true;
         ++presentedFrames;
         clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
         lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1342,6 +1374,7 @@ int main(int argc, char* argv[]) try {
         auto lastFpsTime = std::chrono::steady_clock::now();
         uint64_t decoderGeneration = INITIAL_VIDEO_GENERATION;
         auto decoderState = VideoDecodeState::WaitingForIDR;
+        unsigned consecutivePresentSkips = 0;
         auto applyPendingReset = [&]() {
             const auto requested = recoveryGeneration.load(std::memory_order_acquire);
             if (decoderGeneration != requested) {
@@ -1355,6 +1388,7 @@ int main(int argc, char* argv[]) try {
                 }
                 decoderGeneration = requested;
                 decoderState = VideoDecodeState::WaitingForIDR;
+                consecutivePresentSkips = 0;
             }
             return true;
         };
@@ -1364,6 +1398,9 @@ int main(int argc, char* argv[]) try {
             if (pendingResize.exchange(false)) {
                 uint32_t w = targetWidth.load();
                 uint32_t h = targetHeight.load();
+                if (w != 0 && h != 0 && (w != metrics.clientWidth || h != metrics.clientHeight)) {
+                    presentationSlotReady = false;
+                }
                 if (!renderer.Resize(w, h)) {
                     renderFailed.store(true, std::memory_order_relaxed);
                     break;
@@ -1419,28 +1456,29 @@ int main(int argc, char* argv[]) try {
         if (videoQueue.Pop(pkt)) {
             if (!applyPendingReset()) break;
             if (pkt.generation != decoderGeneration ||
+                pkt.generation == abandonedVideoGeneration.load(std::memory_order_relaxed) ||
                 (decoderState == VideoDecodeState::WaitingForIDR && !pkt.startsGeneration)) {
                 continue;
             }
 
-            auto w0 = std::chrono::high_resolution_clock::now();
-            const HRESULT waitStatus = renderer.WaitForFrameLatency(50);
-            if (FAILED(waitStatus)) {
-                std::cerr << "[Client D3D11] Frame latency wait failed: " << waitStatus << '\n';
-                renderFailed.store(true, std::memory_order_relaxed);
-                break;
-            }
             if (!renderRunning.load(std::memory_order_relaxed)) {
                 break;
             }
-            auto w1 = std::chrono::high_resolution_clock::now();
-            metrics.waitLatencyMs = std::chrono::duration<float, std::milli>(w1 - w0).count();
             if (pkt.generation != recoveryGeneration.load(std::memory_order_acquire)) {
                 continue;
             }
+            presentationDeadline = pkt.queuedAt + VIDEO_QUEUE_AGE_LIMIT;
+            if (std::chrono::steady_clock::now() >= presentationDeadline) {
+                abandonedVideoGeneration.store(decoderGeneration, std::memory_order_release);
+                continue;
+            }
+            const auto queuedDepth = videoQueue.Size();
+            presentDecodedFrames = queuedDepth < VIDEO_QUEUE_CATCH_UP_DEPTH ||
+                                   consecutivePresentSkips >= MAX_CONSECUTIVE_PRESENT_SKIPS;
+            presentedThisDecode = false;
 
             metrics.frameSizeKb = static_cast<float>(pkt.data.size() - AV_INPUT_BUFFER_PADDING_SIZE) / 1024.0f;
-            metrics.videoQueueSize = videoQueue.Size();
+            metrics.videoQueueSize = queuedDepth;
             metrics.frameIntervalMs = pkt.frameIntervalMs;
             metrics.frameJitterMs = pkt.frameJitterMs;
             metrics.bitrateMbps = pkt.networkMetrics.bitrateMbps;
@@ -1454,12 +1492,15 @@ int main(int argc, char* argv[]) try {
                 renderFailed.store(true, std::memory_order_relaxed);
                 break;
             }
-            if (decoderState == VideoDecodeState::WaitingForIDR) {
-                if (decodeStatus == DecodeStatus::Accepted) {
-                    decoderState = VideoDecodeState::Decoding;
-                } else {
-                    rejectedRecoveryGeneration.store(decoderGeneration, std::memory_order_release);
-                }
+            if (decodeStatus == DecodeStatus::Rejected) {
+                abandonedVideoGeneration.store(decoderGeneration, std::memory_order_release);
+            } else {
+                decoderState = VideoDecodeState::Decoding;
+            }
+            if (presentedThisDecode) {
+                consecutivePresentSkips = 0;
+            } else if (consecutivePresentSkips < MAX_CONSECUTIVE_PRESENT_SKIPS) {
+                ++consecutivePresentSkips;
             }
         } else {
             auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1508,7 +1549,7 @@ int main(int argc, char* argv[]) try {
         using VideoSubmission = WebRTCClient::VideoSubmission;
         const auto generation = recoveryGeneration.load(std::memory_order_acquire);
         if (data.empty() || data.size() > ProtocolLimits::VIDEO_FRAME_BYTES ||
-            generation == rejectedRecoveryGeneration.load(std::memory_order_acquire)) {
+            generation == abandonedVideoGeneration.load(std::memory_order_acquire)) {
             return VideoSubmission::Rejected;
         }
         auto now = std::chrono::steady_clock::now();
@@ -1516,7 +1557,13 @@ int main(int argc, char* argv[]) try {
         lastNetFrameReceiveMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count()), std::memory_order_relaxed);
 
+        if (videoQueue.Size() >= VIDEO_QUEUE_DEPTH_LIMIT) {
+            clientQueuePushFails.fetch_add(1, std::memory_order_relaxed);
+            return VideoSubmission::QueueFull;
+        }
+
         EncodedVideoPacket pkt;
+        pkt.queuedAt = now;
         pkt.generation = generation;
         pkt.startsGeneration = startsGeneration;
         if (lastPacketReceiveTime != std::chrono::steady_clock::time_point{} &&
