@@ -155,17 +155,14 @@ int main() {
         });
 
         bool forceIDR = true;
-        std::atomic<bool> cursorResendRequested{false};
-        auto lastIdrRequestTime = std::chrono::steady_clock::now();
+        std::atomic<bool> idrRequested{false};
+        bool resendCursorForIdr = false;
+        auto nextIdrAttempt = std::chrono::steady_clock::time_point{};
+        constexpr auto IDR_ATTEMPT_INTERVAL = std::chrono::milliseconds(200);
 
         streamer.SetControlCallback([&](ControlCommandType cmd) {
             if (cmd == ControlCommandType::RequestIDR) {
-                auto now = std::chrono::steady_clock::now();
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime).count();
-                if (elapsedMs >= 200) {
-                    cursorResendRequested.store(true, std::memory_order_relaxed);
-                    lastIdrRequestTime = now;
-                }
+                idrRequested.store(true, std::memory_order_relaxed);
             }
         });
 
@@ -231,19 +228,20 @@ int main() {
         std::atomic<uint64_t> capturedFramesCount{0};
         std::atomic<uint64_t> lastSendTimestampMs{0};
         std::atomic<uint64_t> sendFailsCount{0};
-        bool frameSubmitted = false;
+        bool recoveryFrameSubmitted = false;
 
         encoder.SetEncodedFrameCallback([&](const uint8_t* data, size_t size) {
             if (!streamer.IsPeerConnected()) {
                 forceIDR = true;
                 return;
             }
-            if (!streamer.SendVideoFrame(data, size, currentCaptureTimestampUs.load(std::memory_order_relaxed))) {
+            const auto sent = streamer.SendVideoFrame(data, size, currentCaptureTimestampUs.load(std::memory_order_relaxed));
+            if (!sent.submitted) {
                 sendFailsCount.fetch_add(1, std::memory_order_relaxed);
                 forceIDR = true;
                 return;
             }
-            frameSubmitted = true;
+            recoveryFrameSubmitted = sent.recoveryPoint;
             sentFrames.fetch_add(1, std::memory_order_relaxed);
             const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -254,8 +252,15 @@ int main() {
             const auto timestampUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 now.time_since_epoch()).count());
             currentCaptureTimestampUs.store(timestampUs, std::memory_order_relaxed);
-            frameSubmitted = false;
-            const bool requestIdr = forceIDR && streamer.IsPeerConnected();
+            recoveryFrameSubmitted = false;
+            const bool requestIdr = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
+            if (requestIdr) {
+                nextIdrAttempt = now + IDR_ATTEMPT_INTERVAL;
+                if (resendCursorForIdr) {
+                    capturer.ResendCursorState();
+                    resendCursorForIdr = false;
+                }
+            }
             const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
             if (result.status == EncodeStatus::Fatal) {
                 std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
@@ -266,7 +271,7 @@ int main() {
             }
             if (result.status == EncodeStatus::Retry) {
                 forceIDR = true;
-            } else if (result.isIdr && frameSubmitted) {
+            } else if (result.isIdr && recoveryFrameSubmitted) {
                 forceIDR = false;
             }
             return result.status;
@@ -282,6 +287,7 @@ int main() {
                 return false;
             }
             forceIDR = true;
+            nextIdrAttempt = {};
             return true;
         };
 
@@ -412,9 +418,9 @@ int main() {
                 encoder.SetBitrate(rates.bitrateBps);
             }
 
-            if (cursorResendRequested.exchange(false, std::memory_order_relaxed)) {
-                capturer.ResendCursorState();
+            if (idrRequested.exchange(false, std::memory_order_relaxed)) {
                 forceIDR = true;
+                resendCursorForIdr = true;
             }
 
             ComPtr<ID3D11Texture2D> capturedTexture;
@@ -446,7 +452,8 @@ int main() {
             if (status == CaptureStatus::Error) return -1;
             if (status == CaptureStatus::Timeout) {
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
-                if (elapsedSinceLast >= kKeepAliveInterval) {
+                const bool idrDue = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
+                if (elapsedSinceLast >= kKeepAliveInterval || idrDue) {
                     const auto result = encodeVideoFrame(now, true);
                     if (result == EncodeStatus::Stopped) return 0;
                     if (result == EncodeStatus::Fatal) return -1;

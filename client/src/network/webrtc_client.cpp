@@ -15,7 +15,7 @@ WebRTCClient::~WebRTCClient() noexcept {
 bool WebRTCClient::Initialize() {
     Shutdown();
     signalingClosed_ = false;
-    sessionExecutor_.Start([this] { CloseSession(); });
+    sessionExecutor_.Start([this] { CloseSession(); }, [this] { OnIdrDeadline(); });
     return true;
 }
 
@@ -27,6 +27,7 @@ void WebRTCClient::RecreatePeerConnection() {
     auto session = std::make_shared<SessionGate>();
     videoInputState_ = VideoInputState::Initializing;
     session_.store(session);
+    sessionExecutor_.ScheduleEarlier(std::chrono::steady_clock::now());
 
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
         std::cout << "[WebRTC Client] Local Description (" << desc.typeString() << ") -> Signaling" << std::endl;
@@ -104,7 +105,7 @@ void WebRTCClient::RecreatePeerConnection() {
                 if (hasPendingConfig_) {
                     ApplyClientConfig(pendingConfig_);
                 }
-                RequestIDR();
+                sessionExecutor_.ScheduleEarlier(std::chrono::steady_clock::now());
             }));
         }
     }));
@@ -118,7 +119,7 @@ void WebRTCClient::RecreatePeerConnection() {
             if (hasPendingConfig_) {
                 ApplyClientConfig(pendingConfig_);
             }
-            RequestIDR();
+            sessionExecutor_.ScheduleEarlier(std::chrono::steady_clock::now());
         } else if (state == rtc::PeerConnection::State::Failed) {
             connected_ = false;
             if (!restartRequested_) {
@@ -171,6 +172,15 @@ void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
     if (!data || size < ProtocolLimits::RTP_HEADER_BYTES + 2 ||
         size > ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES) return;
 
+    if (watchdogResetRequested_.load(std::memory_order_relaxed) &&
+        watchdogResetRequested_.exchange(false, std::memory_order_acquire)) {
+        reorderBuffer_.clear();
+        hasExpectedSeq_ = false;
+        hasGapDetected_ = false;
+        ClearVideoAssembly();
+        BeginVideoRecovery(std::chrono::steady_clock::now());
+    }
+
     periodReceivedPackets_++;
     periodByteCount_ += size;
 
@@ -222,18 +232,11 @@ void WebRTCClient::DrainReorderBuffer() {
                 ClearVideoAssembly();
                 assemblyState_ = AssemblyState::DiscardUntilMarker;
                 BeginVideoRecovery(now);
-                waitingForIDRSince_ = now;
                 hasGapDetected_ = false;
 
                 std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets! Waiting for IDR. Expected seq: "
                           << nextExpectedSeq_ << ", advancing to: " << seq
                           << " (Total lost: " << networkMetrics_.lostPacketsTotal << ")" << std::endl;
-
-                auto idrElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime_).count();
-                if (idrElapsed >= 150) {
-                    lastIdrRequestTime_ = now;
-                    RequestIDR();
-                }
 
                 ProcessOrderedPacket(it->second.data(), it->second.size());
                 nextExpectedSeq_ = static_cast<uint16_t>(seq + 1);
@@ -269,11 +272,6 @@ void WebRTCClient::DispatchAssembledFrame() {
 
     const bool startsGeneration = videoInputState_ == VideoInputState::WaitingForIDR;
     if (startsGeneration && !hevcRecovery_.Prepare(assembledFrameBuffer_)) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - waitingForIDRSince_ >= std::chrono::milliseconds(kIdrWaitSafetyMs)) {
-            waitingForIDRSince_ = now;
-            RequestIDR();
-        }
         ClearVideoAssembly();
         return;
     }
@@ -281,17 +279,17 @@ void WebRTCClient::DispatchAssembledFrame() {
     const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
     const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
     if (result != VideoSubmission::Queued) {
-        const auto now = std::chrono::steady_clock::now();
-        BeginVideoRecovery(now);
-        waitingForIDRSince_ = now;
+        BeginVideoRecovery(std::chrono::steady_clock::now());
         if (result == VideoSubmission::QueueFull) {
             std::cerr << "[WebRTC QUEUE DROP] Frame dropped -> waiting for IDR" << std::endl;
         }
-        RequestIDR();
-    } else if (startsGeneration) {
-        hevcRecovery_ = {};
-        videoInputState_ = VideoInputState::Decoding;
-        std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
+    } else {
+        RecordVideoProgress(startsGeneration);
+        if (startsGeneration) {
+            hevcRecovery_ = {};
+            videoInputState_ = VideoInputState::Decoding;
+            std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
+        }
     }
     ClearVideoAssembly();
 }
@@ -371,19 +369,21 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
 void WebRTCClient::RejectCurrentVideoFrame() {
     ClearVideoAssembly();
     assemblyState_ = AssemblyState::RejectedTimestamp;
-    const auto now = std::chrono::steady_clock::now();
-    BeginVideoRecovery(now);
-    if (now - lastIdrRequestTime_ >= std::chrono::milliseconds(150)) {
-        lastIdrRequestTime_ = now;
-        RequestIDR();
-    }
+    BeginVideoRecovery(std::chrono::steady_clock::now());
 }
 
 void WebRTCClient::BeginVideoRecovery(std::chrono::steady_clock::time_point now) {
     const auto previous = videoInputState_;
     videoInputState_ = VideoInputState::WaitingForIDR;
     hevcRecovery_ = {};
-    if (previous != VideoInputState::WaitingForIDR) waitingForIDRSince_ = now;
+    {
+        std::lock_guard lock(idrRequestMutex_);
+        if (!idrRequest_.waiting) {
+            idrRequest_.waiting = true;
+            idrRequest_.urgent = true;
+            sessionExecutor_.ScheduleEarlier(now);
+        }
+    }
     if (previous == VideoInputState::Decoding && decoderResetCallback_) decoderResetCallback_();
 }
 
@@ -394,6 +394,12 @@ void WebRTCClient::Shutdown() noexcept {
 void WebRTCClient::CloseSession() noexcept {
     const auto session = session_.exchange(nullptr);
     if (session) session->Retire();
+    sessionExecutor_.CancelDeadline();
+    {
+        std::lock_guard lock(idrRequestMutex_);
+        idrRequest_ = {};
+    }
+    watchdogResetRequested_.store(false, std::memory_order_relaxed);
     videoInputState_ = VideoInputState::Stopped;
     if (session && decoderResetCallback_) decoderResetCallback_();
     connected_ = false;
@@ -548,11 +554,55 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK");
 }
 
-void WebRTCClient::RequestIDR() {
+void WebRTCClient::RecordVideoProgress(bool startsGeneration) {
+    std::lock_guard lock(idrRequestMutex_);
+    idrRequest_.lastFrame = std::chrono::steady_clock::now();
+    if (startsGeneration) {
+        idrRequest_.waiting = false;
+        watchdogResetRequested_.store(false, std::memory_order_relaxed);
+    }
+}
+
+void WebRTCClient::OnIdrDeadline() {
+    if (!session_.load()) return;
+
+    const auto now = std::chrono::steady_clock::now();
+    bool watchdogExpired = false;
+    {
+        std::lock_guard lock(idrRequestMutex_);
+        if (!idrRequest_.waiting) {
+            const auto deadline = idrRequest_.lastFrame + VIDEO_WATCHDOG_INTERVAL;
+            if (now < deadline) {
+                sessionExecutor_.ScheduleEarlier(deadline);
+                return;
+            }
+            idrRequest_.waiting = true;
+            idrRequest_.urgent = true;
+            watchdogResetRequested_.store(true, std::memory_order_release);
+            watchdogExpired = true;
+        }
+
+        const auto deadline = idrRequest_.urgent ?
+            idrRequest_.lastAttempt + IDR_MIN_INTERVAL : idrRequest_.retryAt;
+        if (now < deadline) {
+            sessionExecutor_.ScheduleEarlier(deadline);
+            return;
+        }
+        idrRequest_.urgent = false;
+        idrRequest_.lastAttempt = now;
+    }
+    if (watchdogExpired) std::cerr << "[WebRTC] Video watchdog expired, requesting IDR" << std::endl;
+
+    bool queued = false;
     if (auto control = controlChannel_.load(); control && control->isOpen()) {
         ControlCommandMessage msg;
         msg.command = ControlCommandType::RequestIDR;
         const auto bytes = WriteProtocolMessage(msg);
-        TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR");
+        queued = TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR") != RtcSendResult::Failed;
     }
+
+    std::lock_guard lock(idrRequestMutex_);
+    idrRequest_.retryAt = now + (queued ? IDR_RETRY_INTERVAL : IDR_MIN_INTERVAL);
+    sessionExecutor_.ScheduleEarlier(idrRequest_.waiting ? idrRequest_.retryAt :
+                                     idrRequest_.lastFrame + VIDEO_WATCHDOG_INTERVAL);
 }

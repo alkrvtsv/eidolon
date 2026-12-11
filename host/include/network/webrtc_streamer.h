@@ -24,7 +24,12 @@ public:
     void ProcessSignalingMessage(const std::string& msg);
     void OnSignalingDisconnected();
     
-    bool SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs = 0);
+    struct VideoSubmission {
+        bool submitted{false};
+        bool recoveryPoint{false};
+    };
+
+    VideoSubmission SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs);
     void SendAudioFrame(const uint8_t* data, size_t size);
     void SendCursorShape(const CursorShapeMessage& shape, const uint8_t* data);
     void SendCursorPosition(const CursorPositionMessage& pos);

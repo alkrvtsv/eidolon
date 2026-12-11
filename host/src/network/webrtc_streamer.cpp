@@ -2,6 +2,7 @@
 #include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <windows.h>
@@ -321,10 +322,11 @@ bool WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, b
     return videoTrack_->send(std::move(bin));
 }
 
-bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs) {
+WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size,
+                                                               uint64_t captureTimestampUs) {
     SessionGate::Operation operation(session_.load());
     if (!operation || !peerConnected_ || !videoTrack_ || !videoTrack_->isOpen() || !data || size == 0) {
-        return false;
+        return {};
     }
 
     try {
@@ -368,16 +370,31 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
         if (inNal && size > prevNalPayloadStart) {
             nals.push_back({prevNalPayloadStart, size - prevNalPayloadStart});
         }
-        if (nals.empty()) return false;
+        if (nals.empty()) return {};
 
+        constexpr uint8_t VPS = 32;
+        constexpr uint8_t PPS = 34;
+        constexpr uint8_t IDR_W_RADL = 19;
+        constexpr uint8_t IDR_N_LP = 20;
+        std::array<bool, PPS - VPS + 1> parameterSets{};
+        bool sawVideoNal = false;
+        bool recoveryPoint = false;
         bool allPacketsSent = true;
         for (size_t nalIdx = 0; nalIdx < nals.size(); ++nalIdx) {
             const auto& nal = nals[nalIdx];
-            if (nal.payloadSize < 2) return false;
+            if (nal.payloadSize < 2) return {};
 
             const uint8_t* nalData = data + nal.payloadOffset;
+            const uint8_t nalType = (nalData[0] >> 1) & 0x3F;
             size_t nalSize = nal.payloadSize;
             bool isLastNal = (nalIdx == nals.size() - 1);
+            if (nalType >= VPS && nalType <= PPS) {
+                parameterSets[nalType - VPS] = true;
+            } else if (nalType < VPS && !sawVideoNal) {
+                sawVideoNal = true;
+                recoveryPoint = (nalType == IDR_W_RADL || nalType == IDR_N_LP) &&
+                    std::all_of(parameterSets.begin(), parameterSets.end(), [](bool present) { return present; });
+            }
 
             if (nalSize <= ProtocolLimits::RTP_PAYLOAD_BYTES) {
                 bool marker = isLastNal;
@@ -385,8 +402,6 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
             } else {
                 uint8_t nalHeader0 = nalData[0];
                 uint8_t nalHeader1 = nalData[1];
-                uint8_t nalType = (nalHeader0 >> 1) & 0x3F;
-
                 uint8_t payloadHdr0 = (nalHeader0 & 0x81) | (49 << 1);
                 uint8_t payloadHdr1 = nalHeader1;
 
@@ -416,12 +431,12 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
             }
         }
 
-        return allPacketsSent;
+        return {allPacketsSent, allPacketsSent && recoveryPoint};
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Host WARNING] SendVideoFrame: " << e.what() << std::endl;
-        return false;
+        return {};
     } catch (...) {
-        return false;
+        return {};
     }
 }
 

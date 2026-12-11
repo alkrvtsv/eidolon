@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -73,30 +75,43 @@ public:
 
     ~SessionExecutor() { Stop(); }
 
-    void Start(std::function<void()> closeSession) {
+    void Start(std::function<void()> closeSession, std::function<void()> onDeadline = {}) {
         auto mailbox = std::make_shared<Mailbox>();
-        worker_ = std::thread([mailbox, closeSession = std::move(closeSession)] {
+        worker_ = std::thread([mailbox, closeSession = std::move(closeSession), onDeadline = std::move(onDeadline)] {
             std::deque<std::function<void()>> discarded;
             for (;;) {
                 std::function<void()> task;
                 bool stopping;
+                bool deadlineDue = false;
                 {
                     std::unique_lock lock(mailbox->mutex);
-                    mailbox->ready.wait(lock, [&] {
-                        return mailbox->stopping || mailbox->overflow || !mailbox->tasks.empty();
-                    });
+                    while (!mailbox->stopping && !mailbox->overflow && mailbox->tasks.empty()) {
+                        const auto deadline = mailbox->deadline;
+                        if (!deadline) {
+                            mailbox->ready.wait(lock);
+                        } else if (*deadline > std::chrono::steady_clock::now()) {
+                            mailbox->ready.wait_until(lock, *deadline);
+                        } else {
+                            break;
+                        }
+                    }
                     stopping = mailbox->stopping;
                     if (stopping || mailbox->overflow) {
                         discarded.swap(mailbox->tasks);
+                        mailbox->deadline.reset();
+                    } else if (mailbox->deadline && *mailbox->deadline <= std::chrono::steady_clock::now()) {
+                        mailbox->deadline.reset();
+                        deadlineDue = true;
                     } else {
                         task = std::move(mailbox->tasks.front());
                         mailbox->tasks.pop_front();
                     }
                 }
 
-                if (task) {
+                if (task || deadlineDue) {
                     try {
-                        task();
+                        if (task) task();
+                        else if (onDeadline) onDeadline();
                     } catch (const std::exception& error) {
                         std::cerr << "[WebRTC] Session operation failed: " << error.what() << '\n';
                         closeSession();
@@ -116,6 +131,28 @@ public:
             }
         });
         mailbox_.store(std::move(mailbox));
+    }
+
+    void ScheduleEarlier(std::chrono::steady_clock::time_point deadline) {
+        if (auto mailbox = mailbox_.load()) {
+            {
+                std::lock_guard lock(mailbox->mutex);
+                if (mailbox->stopping || mailbox->overflow ||
+                    (mailbox->deadline && *mailbox->deadline <= deadline)) return;
+                mailbox->deadline = deadline;
+            }
+            mailbox->ready.notify_one();
+        }
+    }
+
+    void CancelDeadline() {
+        if (auto mailbox = mailbox_.load()) {
+            {
+                std::lock_guard lock(mailbox->mutex);
+                mailbox->deadline.reset();
+            }
+            mailbox->ready.notify_one();
+        }
     }
 
     void Stop() {
@@ -161,6 +198,7 @@ private:
         std::mutex mutex;
         std::condition_variable ready;
         std::deque<std::function<void()>> tasks;
+        std::optional<std::chrono::steady_clock::time_point> deadline;
         bool overflow{false};
         bool stopping{false};
     };

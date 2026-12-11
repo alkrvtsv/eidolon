@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <mutex>
 #include <utility>
 #include <chrono>
 
@@ -74,7 +75,8 @@ private:
     void ApplyClientConfig(const ClientConfigMessage& config);
     void CloseSession() noexcept;
     void RecreatePeerConnection();
-    void RequestIDR();
+    void OnIdrDeadline();
+    void RecordVideoProgress(bool startsGeneration);
     void SendNack(uint16_t firstSeq, uint16_t count);
 
     static bool SequenceLessThan(uint16_t s1, uint16_t s2) noexcept {
@@ -120,10 +122,22 @@ private:
     Hevc::Recovery hevcRecovery_;
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
-    std::chrono::steady_clock::time_point waitingForIDRSince_{};
-    std::chrono::steady_clock::time_point lastIdrRequestTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
-    static constexpr int64_t kIdrWaitSafetyMs = 2000;
+    static constexpr auto IDR_MIN_INTERVAL = std::chrono::milliseconds(150);
+    static constexpr auto IDR_RETRY_INTERVAL = std::chrono::milliseconds(500);
+    static constexpr auto VIDEO_WATCHDOG_INTERVAL = std::chrono::milliseconds(500);
+
+    struct IdrRequestState {
+        std::chrono::steady_clock::time_point lastFrame{};
+        std::chrono::steady_clock::time_point lastAttempt{};
+        std::chrono::steady_clock::time_point retryAt{};
+        bool waiting{true};
+        bool urgent{true};
+    };
+
+    std::mutex idrRequestMutex_;
+    IdrRequestState idrRequest_;
+    std::atomic<bool> watchdogResetRequested_{false};
     NetworkMetrics networkMetrics_;
 
     uint32_t periodReceivedPackets_{0};
