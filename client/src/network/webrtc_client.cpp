@@ -258,6 +258,7 @@ void WebRTCClient::ClearVideoAssembly() noexcept {
     fuBuffer_.clear();
     assemblyState_ = AssemblyState::Empty;
     framePacketCount_ = 0;
+    frameHasIdr_ = false;
 }
 
 void WebRTCClient::DispatchAssembledFrame() {
@@ -270,13 +271,25 @@ void WebRTCClient::DispatchAssembledFrame() {
         return;
     }
 
-    const bool startsGeneration = videoInputState_ == VideoInputState::WaitingForIDR;
-    if (startsGeneration && !hevcRecovery_.Prepare(assembledFrameBuffer_)) {
-        ClearVideoAssembly();
+    const bool waitingForIdr = videoInputState_ == VideoInputState::WaitingForIDR;
+    Hevc::PictureSize pictureSize;
+    if ((waitingForIdr || frameHasIdr_) && !hevcRecovery_.Prepare(assembledFrameBuffer_, pictureSize)) {
+        if (waitingForIdr) {
+            ClearVideoAssembly();
+        } else {
+            RejectCurrentVideoFrame();
+        }
         return;
     }
 
+    const bool sizeChanged = frameHasIdr_ && videoSize_ && *videoSize_ != pictureSize;
+    if (sizeChanged && !waitingForIdr) {
+        videoInputState_ = VideoInputState::WaitingForIDR;
+        if (decoderResetCallback_) decoderResetCallback_();
+    }
+
     const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
+    const bool startsGeneration = waitingForIdr || sizeChanged;
     const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
     if (result != VideoSubmission::Queued) {
         BeginVideoRecovery(std::chrono::steady_clock::now());
@@ -285,9 +298,13 @@ void WebRTCClient::DispatchAssembledFrame() {
         }
     } else {
         RecordVideoProgress(startsGeneration);
+        if (waitingForIdr || frameHasIdr_) videoSize_ = pictureSize;
         if (startsGeneration) {
-            hevcRecovery_ = {};
             videoInputState_ = VideoInputState::Decoding;
+            if (sizeChanged) {
+                std::cout << "[WebRTC] Video size changed to " << pictureSize.width << 'x' << pictureSize.height
+                          << " at RTP timestamp " << currentFrameTimestamp_ << std::endl;
+            }
             std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
         }
     }
@@ -351,6 +368,7 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
         }
         fuBuffer_.insert(fuBuffer_.end(), payload + 3, payload + payloadSize);
         if (end) {
+            frameHasIdr_ = frameHasIdr_ || Hevc::IsIdr(originalType);
             assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), fuBuffer_.begin(), fuBuffer_.end());
             fuBuffer_.clear();
         }
@@ -359,6 +377,7 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
             RejectCurrentVideoFrame();
             return;
         }
+        frameHasIdr_ = frameHasIdr_ || Hevc::IsIdr(nalType);
         assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), Hevc::START_CODE.begin(), Hevc::START_CODE.end());
         assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), payload, payload + payloadSize);
     }
@@ -414,6 +433,7 @@ void WebRTCClient::CloseSession() noexcept {
 
     ClearVideoAssembly();
     hevcRecovery_ = {};
+    videoSize_.reset();
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
     networkMetrics_ = {};

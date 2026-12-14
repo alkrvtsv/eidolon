@@ -172,7 +172,8 @@ start "Eidolon Signaling" cmd /k ".venv\Scripts\python.exe signaling\main.py"
 timeout /t 2 /nobreak >nul
 
 echo [2/2] Zapusk Eidolon Host...
-start "Eidolon Host" cmd /k "build\host\Release\eidolon_host.exe"
+REM start "Eidolon Host" cmd /k "build\host\Release\eidolon_host.exe"
+start "Eidolon Host F208" cmd /k call "C:\Users\alkrvtsv\.codex\visualizations\2026\12\09\01a259c3-528b-7b71-b5c6-a93cad0adafb\f2.08\resize-trace\host\Run-F208-Host.cmd"
 ```
 
 4. *vcpkg.json*
@@ -457,6 +458,7 @@ private:
 #include "protocol.h"
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <vector>
 
 namespace Hevc {
@@ -473,6 +475,16 @@ inline constexpr std::array<uint8_t, 4> START_CODE{0, 0, 0, 1};
 inline uint8_t NalType(uint8_t header) noexcept {
     return (header >> 1) & 0x3f;
 }
+
+inline bool IsIdr(uint8_t type) noexcept {
+    return type == IDR_W_RADL || type == IDR_N_LP;
+}
+
+struct PictureSize {
+    uint32_t width{0};
+    uint32_t height{0};
+    bool operator==(const PictureSize&) const = default;
+};
 
 class RbspReader {
 public:
@@ -501,7 +513,7 @@ public:
             const auto bit = Read(1);
             if (!bit) return std::nullopt;
             if (*bit != 0) break;
-            if ((uint32_t{1} << ++zeros) > limit) return std::nullopt;
+            if (++zeros == 32 || (uint32_t{1} << zeros) > limit) return std::nullopt;
         }
         const auto suffix = Read(zeros);
         if (!suffix) return std::nullopt;
@@ -532,7 +544,7 @@ private:
 
 class Recovery {
 public:
-    bool Prepare(std::vector<uint8_t>& accessUnit) {
+    bool Prepare(std::vector<uint8_t>& accessUnit, PictureSize& pictureSize) {
         constexpr unsigned NAL_HEADER_SIZE = 2;
         if (accessUnit.size() > ProtocolLimits::VIDEO_FRAME_BYTES) return false;
         std::optional<uint32_t> pictureId;
@@ -557,7 +569,7 @@ public:
                 if (pictureId || hasOtherPicture || !StoreParameterSet(type, rbsp, bytes.subspan(start, end - start), start)) {
                     return false;
                 }
-            } else if (type == IDR_W_RADL || type == IDR_N_LP) {
+            } else if (IsIdr(type)) {
                 const auto firstSlice = rbsp.Read(1);
                 if (!firstSlice || *firstSlice != static_cast<unsigned>(!pictureId) || !rbsp.Skip(1) ||
                     hasOtherPicture || (pictureId && pictureType != type)) return false;
@@ -581,8 +593,12 @@ public:
         if (sps.bytes.empty()) return false;
         const auto& vps = vps_[sps.parentId];
         if (vps.bytes.empty()) return false;
+        if (!sps.pictureSize) return false;
         if (vps.unit == unitNumber_ && sps.unit == unitNumber_ && pps.unit == unitNumber_ &&
-            vps.offset < sps.offset && sps.offset < pps.offset) return true;
+            vps.offset < sps.offset && sps.offset < pps.offset) {
+            pictureSize = *sps.pictureSize;
+            return true;
+        }
 
         const size_t prefixSize = vps.bytes.size() + sps.bytes.size() + pps.bytes.size();
         if (prefixSize > ProtocolLimits::VIDEO_FRAME_BYTES - accessUnit.size()) return false;
@@ -595,6 +611,7 @@ public:
         }
         recoveryUnit.insert(recoveryUnit.end(), prefixPosition, accessUnit.end());
         accessUnit.swap(recoveryUnit);
+        pictureSize = *sps.pictureSize;
         return true;
     }
 
@@ -604,17 +621,42 @@ private:
         uint32_t parentId{0};
         uint64_t unit{0};
         size_t offset{0};
+        std::optional<PictureSize> pictureSize;
     };
 
-    bool Save(ParameterSet& parameterSet, uint32_t parentId, std::span<const uint8_t> nal, size_t offset) {
+    bool Save(ParameterSet& parameterSet, uint32_t parentId, std::span<const uint8_t> nal, size_t offset,
+              std::optional<PictureSize> pictureSize = std::nullopt) {
         const auto remaining = cachedBytes_ - parameterSet.bytes.size();
         if (nal.size() > ProtocolLimits::VIDEO_FRAME_BYTES - remaining) return false;
         std::vector<uint8_t>(nal.begin(), nal.end()).swap(parameterSet.bytes);
         parameterSet.parentId = parentId;
         parameterSet.unit = unitNumber_;
         parameterSet.offset = offset;
+        parameterSet.pictureSize = pictureSize;
         cachedBytes_ = remaining + nal.size();
         return true;
+    }
+
+    static std::optional<PictureSize> ParsePictureSize(RbspReader& rbsp) noexcept {
+        constexpr auto limit = (std::numeric_limits<uint32_t>::max)();
+        const auto chroma = rbsp.ReadId(4);
+        if (!chroma || (*chroma == 3 && !rbsp.Skip(1))) return std::nullopt;
+        const auto width = rbsp.ReadId(limit);
+        const auto height = rbsp.ReadId(limit);
+        const auto cropped = rbsp.Read(1);
+        if (!width || !height || !cropped || *width == 0 || *height == 0) return std::nullopt;
+        if (*cropped == 0) return PictureSize{*width, *height};
+
+        const auto left = rbsp.ReadId(limit);
+        const auto right = rbsp.ReadId(limit);
+        const auto top = rbsp.ReadId(limit);
+        const auto bottom = rbsp.ReadId(limit);
+        if (!left || !right || !top || !bottom) return std::nullopt;
+
+        const uint64_t cropWidth = (static_cast<uint64_t>(*left) + *right) * ((*chroma == 1 || *chroma == 2) ? 2 : 1);
+        const uint64_t cropHeight = (static_cast<uint64_t>(*top) + *bottom) * (*chroma == 1 ? 2 : 1);
+        if (cropWidth >= *width || cropHeight >= *height) return std::nullopt;
+        return PictureSize{*width - static_cast<uint32_t>(cropWidth), *height - static_cast<uint32_t>(cropHeight)};
     }
 
     bool StoreParameterSet(uint8_t type, RbspReader& rbsp, std::span<const uint8_t> nal, size_t offset) {
@@ -628,7 +670,9 @@ private:
             if (!vpsId || !subLayers || *subLayers > 6 || !rbsp.Skip(1) ||
                 !SkipProfileTierLevel(rbsp, *subLayers)) return false;
             const auto id = rbsp.ReadId(static_cast<uint32_t>(sps_.size()));
-            return id && Save(sps_[*id], *vpsId, nal, offset);
+            if (!id) return false;
+            const auto pictureSize = ParsePictureSize(rbsp);
+            return pictureSize && Save(sps_[*id], *vpsId, nal, offset, pictureSize);
         }
         const auto id = rbsp.ReadId(static_cast<uint32_t>(pps_.size()));
         const auto spsId = rbsp.ReadId(static_cast<uint32_t>(sps_.size()));
@@ -783,9 +827,11 @@ private:
     std::vector<uint8_t> fuBuffer_;
     uint32_t currentFrameTimestamp_{0};
     std::size_t framePacketCount_{0};
+    bool frameHasIdr_{false};
     AssemblyState assemblyState_{AssemblyState::Empty};
     VideoInputState videoInputState_{VideoInputState::Stopped};
     Hevc::Recovery hevcRecovery_;
+    std::optional<Hevc::PictureSize> videoSize_;
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
@@ -2730,6 +2776,7 @@ void WebRTCClient::ClearVideoAssembly() noexcept {
     fuBuffer_.clear();
     assemblyState_ = AssemblyState::Empty;
     framePacketCount_ = 0;
+    frameHasIdr_ = false;
 }
 
 void WebRTCClient::DispatchAssembledFrame() {
@@ -2742,13 +2789,25 @@ void WebRTCClient::DispatchAssembledFrame() {
         return;
     }
 
-    const bool startsGeneration = videoInputState_ == VideoInputState::WaitingForIDR;
-    if (startsGeneration && !hevcRecovery_.Prepare(assembledFrameBuffer_)) {
-        ClearVideoAssembly();
+    const bool waitingForIdr = videoInputState_ == VideoInputState::WaitingForIDR;
+    Hevc::PictureSize pictureSize;
+    if ((waitingForIdr || frameHasIdr_) && !hevcRecovery_.Prepare(assembledFrameBuffer_, pictureSize)) {
+        if (waitingForIdr) {
+            ClearVideoAssembly();
+        } else {
+            RejectCurrentVideoFrame();
+        }
         return;
     }
 
+    const bool sizeChanged = frameHasIdr_ && videoSize_ && *videoSize_ != pictureSize;
+    if (sizeChanged && !waitingForIdr) {
+        videoInputState_ = VideoInputState::WaitingForIDR;
+        if (decoderResetCallback_) decoderResetCallback_();
+    }
+
     const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
+    const bool startsGeneration = waitingForIdr || sizeChanged;
     const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
     if (result != VideoSubmission::Queued) {
         BeginVideoRecovery(std::chrono::steady_clock::now());
@@ -2757,9 +2816,13 @@ void WebRTCClient::DispatchAssembledFrame() {
         }
     } else {
         RecordVideoProgress(startsGeneration);
+        if (waitingForIdr || frameHasIdr_) videoSize_ = pictureSize;
         if (startsGeneration) {
-            hevcRecovery_ = {};
             videoInputState_ = VideoInputState::Decoding;
+            if (sizeChanged) {
+                std::cout << "[WebRTC] Video size changed to " << pictureSize.width << 'x' << pictureSize.height
+                          << " at RTP timestamp " << currentFrameTimestamp_ << std::endl;
+            }
             std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
         }
     }
@@ -2823,6 +2886,7 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
         }
         fuBuffer_.insert(fuBuffer_.end(), payload + 3, payload + payloadSize);
         if (end) {
+            frameHasIdr_ = frameHasIdr_ || Hevc::IsIdr(originalType);
             assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), fuBuffer_.begin(), fuBuffer_.end());
             fuBuffer_.clear();
         }
@@ -2831,6 +2895,7 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
             RejectCurrentVideoFrame();
             return;
         }
+        frameHasIdr_ = frameHasIdr_ || Hevc::IsIdr(nalType);
         assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), Hevc::START_CODE.begin(), Hevc::START_CODE.end());
         assembledFrameBuffer_.insert(assembledFrameBuffer_.end(), payload, payload + payloadSize);
     }
@@ -2886,6 +2951,7 @@ void WebRTCClient::CloseSession() noexcept {
 
     ClearVideoAssembly();
     hevcRecovery_ = {};
+    videoSize_.reset();
     hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
     networkMetrics_ = {};

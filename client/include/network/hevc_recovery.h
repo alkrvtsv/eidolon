@@ -3,6 +3,7 @@
 #include "protocol.h"
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <vector>
 
 namespace Hevc {
@@ -19,6 +20,16 @@ inline constexpr std::array<uint8_t, 4> START_CODE{0, 0, 0, 1};
 inline uint8_t NalType(uint8_t header) noexcept {
     return (header >> 1) & 0x3f;
 }
+
+inline bool IsIdr(uint8_t type) noexcept {
+    return type == IDR_W_RADL || type == IDR_N_LP;
+}
+
+struct PictureSize {
+    uint32_t width{0};
+    uint32_t height{0};
+    bool operator==(const PictureSize&) const = default;
+};
 
 class RbspReader {
 public:
@@ -47,7 +58,7 @@ public:
             const auto bit = Read(1);
             if (!bit) return std::nullopt;
             if (*bit != 0) break;
-            if ((uint32_t{1} << ++zeros) > limit) return std::nullopt;
+            if (++zeros == 32 || (uint32_t{1} << zeros) > limit) return std::nullopt;
         }
         const auto suffix = Read(zeros);
         if (!suffix) return std::nullopt;
@@ -78,7 +89,7 @@ private:
 
 class Recovery {
 public:
-    bool Prepare(std::vector<uint8_t>& accessUnit) {
+    bool Prepare(std::vector<uint8_t>& accessUnit, PictureSize& pictureSize) {
         constexpr unsigned NAL_HEADER_SIZE = 2;
         if (accessUnit.size() > ProtocolLimits::VIDEO_FRAME_BYTES) return false;
         std::optional<uint32_t> pictureId;
@@ -103,7 +114,7 @@ public:
                 if (pictureId || hasOtherPicture || !StoreParameterSet(type, rbsp, bytes.subspan(start, end - start), start)) {
                     return false;
                 }
-            } else if (type == IDR_W_RADL || type == IDR_N_LP) {
+            } else if (IsIdr(type)) {
                 const auto firstSlice = rbsp.Read(1);
                 if (!firstSlice || *firstSlice != static_cast<unsigned>(!pictureId) || !rbsp.Skip(1) ||
                     hasOtherPicture || (pictureId && pictureType != type)) return false;
@@ -127,8 +138,12 @@ public:
         if (sps.bytes.empty()) return false;
         const auto& vps = vps_[sps.parentId];
         if (vps.bytes.empty()) return false;
+        if (!sps.pictureSize) return false;
         if (vps.unit == unitNumber_ && sps.unit == unitNumber_ && pps.unit == unitNumber_ &&
-            vps.offset < sps.offset && sps.offset < pps.offset) return true;
+            vps.offset < sps.offset && sps.offset < pps.offset) {
+            pictureSize = *sps.pictureSize;
+            return true;
+        }
 
         const size_t prefixSize = vps.bytes.size() + sps.bytes.size() + pps.bytes.size();
         if (prefixSize > ProtocolLimits::VIDEO_FRAME_BYTES - accessUnit.size()) return false;
@@ -141,6 +156,7 @@ public:
         }
         recoveryUnit.insert(recoveryUnit.end(), prefixPosition, accessUnit.end());
         accessUnit.swap(recoveryUnit);
+        pictureSize = *sps.pictureSize;
         return true;
     }
 
@@ -150,17 +166,42 @@ private:
         uint32_t parentId{0};
         uint64_t unit{0};
         size_t offset{0};
+        std::optional<PictureSize> pictureSize;
     };
 
-    bool Save(ParameterSet& parameterSet, uint32_t parentId, std::span<const uint8_t> nal, size_t offset) {
+    bool Save(ParameterSet& parameterSet, uint32_t parentId, std::span<const uint8_t> nal, size_t offset,
+              std::optional<PictureSize> pictureSize = std::nullopt) {
         const auto remaining = cachedBytes_ - parameterSet.bytes.size();
         if (nal.size() > ProtocolLimits::VIDEO_FRAME_BYTES - remaining) return false;
         std::vector<uint8_t>(nal.begin(), nal.end()).swap(parameterSet.bytes);
         parameterSet.parentId = parentId;
         parameterSet.unit = unitNumber_;
         parameterSet.offset = offset;
+        parameterSet.pictureSize = pictureSize;
         cachedBytes_ = remaining + nal.size();
         return true;
+    }
+
+    static std::optional<PictureSize> ParsePictureSize(RbspReader& rbsp) noexcept {
+        constexpr auto limit = (std::numeric_limits<uint32_t>::max)();
+        const auto chroma = rbsp.ReadId(4);
+        if (!chroma || (*chroma == 3 && !rbsp.Skip(1))) return std::nullopt;
+        const auto width = rbsp.ReadId(limit);
+        const auto height = rbsp.ReadId(limit);
+        const auto cropped = rbsp.Read(1);
+        if (!width || !height || !cropped || *width == 0 || *height == 0) return std::nullopt;
+        if (*cropped == 0) return PictureSize{*width, *height};
+
+        const auto left = rbsp.ReadId(limit);
+        const auto right = rbsp.ReadId(limit);
+        const auto top = rbsp.ReadId(limit);
+        const auto bottom = rbsp.ReadId(limit);
+        if (!left || !right || !top || !bottom) return std::nullopt;
+
+        const uint64_t cropWidth = (static_cast<uint64_t>(*left) + *right) * ((*chroma == 1 || *chroma == 2) ? 2 : 1);
+        const uint64_t cropHeight = (static_cast<uint64_t>(*top) + *bottom) * (*chroma == 1 ? 2 : 1);
+        if (cropWidth >= *width || cropHeight >= *height) return std::nullopt;
+        return PictureSize{*width - static_cast<uint32_t>(cropWidth), *height - static_cast<uint32_t>(cropHeight)};
     }
 
     bool StoreParameterSet(uint8_t type, RbspReader& rbsp, std::span<const uint8_t> nal, size_t offset) {
@@ -174,7 +215,9 @@ private:
             if (!vpsId || !subLayers || *subLayers > 6 || !rbsp.Skip(1) ||
                 !SkipProfileTierLevel(rbsp, *subLayers)) return false;
             const auto id = rbsp.ReadId(static_cast<uint32_t>(sps_.size()));
-            return id && Save(sps_[*id], *vpsId, nal, offset);
+            if (!id) return false;
+            const auto pictureSize = ParsePictureSize(rbsp);
+            return pictureSize && Save(sps_[*id], *vpsId, nal, offset, pictureSize);
         }
         const auto id = rbsp.ReadId(static_cast<uint32_t>(pps_.size()));
         const auto spsId = rbsp.ReadId(static_cast<uint32_t>(sps_.size()));

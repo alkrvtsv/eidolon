@@ -117,9 +117,11 @@ private:
     std::vector<uint8_t> fuBuffer_;
     uint32_t currentFrameTimestamp_{0};
     std::size_t framePacketCount_{0};
+    bool frameHasIdr_{false};
     AssemblyState assemblyState_{AssemblyState::Empty};
     VideoInputState videoInputState_{VideoInputState::Stopped};
     Hevc::Recovery hevcRecovery_;
+    std::optional<Hevc::PictureSize> videoSize_;
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
