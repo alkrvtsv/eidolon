@@ -676,6 +676,7 @@ private:
 #include <string>
 #include <vector>
 #include <map>
+#include <mutex>
 #include <utility>
 #include <chrono>
 
@@ -740,7 +741,8 @@ private:
     void ApplyClientConfig(const ClientConfigMessage& config);
     void CloseSession() noexcept;
     void RecreatePeerConnection();
-    void RequestIDR();
+    void OnIdrDeadline();
+    void RecordVideoProgress(bool startsGeneration);
     void SendNack(uint16_t firstSeq, uint16_t count);
 
     static bool SequenceLessThan(uint16_t s1, uint16_t s2) noexcept {
@@ -786,10 +788,22 @@ private:
     Hevc::Recovery hevcRecovery_;
     bool hasGapDetected_{false};
     std::chrono::steady_clock::time_point gapDetectedTime_{};
-    std::chrono::steady_clock::time_point waitingForIDRSince_{};
-    std::chrono::steady_clock::time_point lastIdrRequestTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
-    static constexpr int64_t kIdrWaitSafetyMs = 2000;
+    static constexpr auto IDR_MIN_INTERVAL = std::chrono::milliseconds(150);
+    static constexpr auto IDR_RETRY_INTERVAL = std::chrono::milliseconds(500);
+    static constexpr auto VIDEO_WATCHDOG_INTERVAL = std::chrono::milliseconds(500);
+
+    struct IdrRequestState {
+        std::chrono::steady_clock::time_point lastFrame{};
+        std::chrono::steady_clock::time_point lastAttempt{};
+        std::chrono::steady_clock::time_point retryAt{};
+        bool waiting{true};
+        bool urgent{true};
+    };
+
+    std::mutex idrRequestMutex_;
+    IdrRequestState idrRequest_;
+    std::atomic<bool> watchdogResetRequested_{false};
     NetworkMetrics networkMetrics_;
 
     uint32_t periodReceivedPackets_{0};
@@ -1831,8 +1845,15 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
 #include <algorithm>
 #include <limits>
 #include <iostream>
+#include <memory>
 
 namespace {
+
+AVCodecParserContext* CreateFrameParser(AVCodecID codecId) noexcept {
+    auto* parser = av_parser_init(codecId);
+    if (parser) parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    return parser;
+}
 
 void LogAvError(const char* operation, int error) {
     char details[AV_ERROR_MAX_STRING_SIZE]{};
@@ -1899,7 +1920,7 @@ bool FFmpegD3D11VADecoder::Initialize(ID3D11Device* device, ID3D11DeviceContext*
         return false;
     }
 
-    parserContext_ = av_parser_init(codec_->id);
+    parserContext_ = CreateFrameParser(codec_->id);
     if (!parserContext_) {
         Shutdown();
         return false;
@@ -1948,7 +1969,7 @@ bool FFmpegD3D11VADecoder::Flush() noexcept {
     if (!codecContext_ || !codec_ || !parserContext_) {
         return false;
     }
-    auto* parser = av_parser_init(codec_->id);
+    auto* parser = CreateFrameParser(codec_->id);
     if (!parser) {
         std::cerr << "[Client FFmpeg] Failed to recreate HEVC parser\n";
         return false;
@@ -2041,57 +2062,36 @@ DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, 
         return ReportDecodeError("Decode input", AVERROR_INVALIDDATA);
     }
 
-    const uint8_t* parseData = paddedFrame.data();
-    int parseSize = static_cast<int>(size);
+    const auto inputSize = static_cast<int>(size);
+    uint8_t* frameData = nullptr;
+    int frameSize = 0;
+    const int consumed = av_parser_parse2(parserContext_, codecContext_, &frameData, &frameSize,
+                                         paddedFrame.data(), inputSize, AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+    if (consumed < 0) return ReportDecodeError("av_parser_parse2", consumed);
+    if (consumed != inputSize || frameSize != inputSize || frameData != paddedFrame.data()) {
+        return ReportDecodeError("av_parser_parse2 complete frame", AVERROR_INVALIDDATA);
+    }
 
-    while (parseSize > 0) {
-        int parsedBytes = av_parser_parse2(
-            parserContext_,
-            codecContext_,
-            &packet_->data,
-            &packet_->size,
-            parseData,
-            parseSize,
-            AV_NOPTS_VALUE,
-            AV_NOPTS_VALUE,
-            0
-        );
-
-        if (parsedBytes < 0 || parsedBytes > parseSize || (parsedBytes == 0 && packet_->size == 0) ||
-            packet_->size < 0 || (packet_->size > 0 && !packet_->data)) {
-            av_packet_unref(packet_);
-            const int error = parsedBytes == AVERROR(ENOMEM) ? parsedBytes : AVERROR_INVALIDDATA;
-            return ReportDecodeError("av_parser_parse2", error);
-        }
-
-        parseData += parsedBytes;
-        parseSize -= parsedBytes;
-
-        if (packet_->size == 0) {
-            continue;
-        }
-
-        int sendResult = avcodec_send_packet(codecContext_, packet_);
+    {
+        const std::unique_ptr<AVPacket, decltype(&av_packet_unref)> packetView(packet_, av_packet_unref);
+        packetView->data = frameData;
+        packetView->size = frameSize;
+        int sendResult = avcodec_send_packet(codecContext_, packetView.get());
         if (sendResult == AVERROR(EAGAIN)) {
             const int receiveResult = ReceiveFrames(render);
             if (receiveResult != AVERROR(EAGAIN)) {
-                av_packet_unref(packet_);
                 return ReportDecodeError("avcodec_receive_frame", receiveResult);
             }
-            sendResult = avcodec_send_packet(codecContext_, packet_);
+            sendResult = avcodec_send_packet(codecContext_, packetView.get());
         }
-        av_packet_unref(packet_);
         if (sendResult < 0) {
             return ReportDecodeError("avcodec_send_packet", sendResult);
         }
-
-        const int receiveResult = ReceiveFrames(render);
-        if (receiveResult != AVERROR(EAGAIN)) {
-            return ReportDecodeError("avcodec_receive_frame", receiveResult);
-        }
     }
 
-    return DecodeStatus::Accepted;
+    const int receiveResult = ReceiveFrames(render);
+    return receiveResult == AVERROR(EAGAIN) ?
+        DecodeStatus::Accepted : ReportDecodeError("avcodec_receive_frame", receiveResult);
 }
 
 ```
@@ -2487,7 +2487,7 @@ WebRTCClient::~WebRTCClient() noexcept {
 bool WebRTCClient::Initialize() {
     Shutdown();
     signalingClosed_ = false;
-    sessionExecutor_.Start([this] { CloseSession(); });
+    sessionExecutor_.Start([this] { CloseSession(); }, [this] { OnIdrDeadline(); });
     return true;
 }
 
@@ -2499,6 +2499,7 @@ void WebRTCClient::RecreatePeerConnection() {
     auto session = std::make_shared<SessionGate>();
     videoInputState_ = VideoInputState::Initializing;
     session_.store(session);
+    sessionExecutor_.ScheduleEarlier(std::chrono::steady_clock::now());
 
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
         std::cout << "[WebRTC Client] Local Description (" << desc.typeString() << ") -> Signaling" << std::endl;
@@ -2576,7 +2577,7 @@ void WebRTCClient::RecreatePeerConnection() {
                 if (hasPendingConfig_) {
                     ApplyClientConfig(pendingConfig_);
                 }
-                RequestIDR();
+                sessionExecutor_.ScheduleEarlier(std::chrono::steady_clock::now());
             }));
         }
     }));
@@ -2590,7 +2591,7 @@ void WebRTCClient::RecreatePeerConnection() {
             if (hasPendingConfig_) {
                 ApplyClientConfig(pendingConfig_);
             }
-            RequestIDR();
+            sessionExecutor_.ScheduleEarlier(std::chrono::steady_clock::now());
         } else if (state == rtc::PeerConnection::State::Failed) {
             connected_ = false;
             if (!restartRequested_) {
@@ -2643,6 +2644,15 @@ void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
     if (!data || size < ProtocolLimits::RTP_HEADER_BYTES + 2 ||
         size > ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES) return;
 
+    if (watchdogResetRequested_.load(std::memory_order_relaxed) &&
+        watchdogResetRequested_.exchange(false, std::memory_order_acquire)) {
+        reorderBuffer_.clear();
+        hasExpectedSeq_ = false;
+        hasGapDetected_ = false;
+        ClearVideoAssembly();
+        BeginVideoRecovery(std::chrono::steady_clock::now());
+    }
+
     periodReceivedPackets_++;
     periodByteCount_ += size;
 
@@ -2694,18 +2704,11 @@ void WebRTCClient::DrainReorderBuffer() {
                 ClearVideoAssembly();
                 assemblyState_ = AssemblyState::DiscardUntilMarker;
                 BeginVideoRecovery(now);
-                waitingForIDRSince_ = now;
                 hasGapDetected_ = false;
 
                 std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets! Waiting for IDR. Expected seq: "
                           << nextExpectedSeq_ << ", advancing to: " << seq
                           << " (Total lost: " << networkMetrics_.lostPacketsTotal << ")" << std::endl;
-
-                auto idrElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime_).count();
-                if (idrElapsed >= 150) {
-                    lastIdrRequestTime_ = now;
-                    RequestIDR();
-                }
 
                 ProcessOrderedPacket(it->second.data(), it->second.size());
                 nextExpectedSeq_ = static_cast<uint16_t>(seq + 1);
@@ -2741,11 +2744,6 @@ void WebRTCClient::DispatchAssembledFrame() {
 
     const bool startsGeneration = videoInputState_ == VideoInputState::WaitingForIDR;
     if (startsGeneration && !hevcRecovery_.Prepare(assembledFrameBuffer_)) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now - waitingForIDRSince_ >= std::chrono::milliseconds(kIdrWaitSafetyMs)) {
-            waitingForIDRSince_ = now;
-            RequestIDR();
-        }
         ClearVideoAssembly();
         return;
     }
@@ -2753,17 +2751,17 @@ void WebRTCClient::DispatchAssembledFrame() {
     const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
     const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
     if (result != VideoSubmission::Queued) {
-        const auto now = std::chrono::steady_clock::now();
-        BeginVideoRecovery(now);
-        waitingForIDRSince_ = now;
+        BeginVideoRecovery(std::chrono::steady_clock::now());
         if (result == VideoSubmission::QueueFull) {
             std::cerr << "[WebRTC QUEUE DROP] Frame dropped -> waiting for IDR" << std::endl;
         }
-        RequestIDR();
-    } else if (startsGeneration) {
-        hevcRecovery_ = {};
-        videoInputState_ = VideoInputState::Decoding;
-        std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
+    } else {
+        RecordVideoProgress(startsGeneration);
+        if (startsGeneration) {
+            hevcRecovery_ = {};
+            videoInputState_ = VideoInputState::Decoding;
+            std::cout << "[WebRTC] Complete IDR queued, resuming decode" << std::endl;
+        }
     }
     ClearVideoAssembly();
 }
@@ -2843,19 +2841,21 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
 void WebRTCClient::RejectCurrentVideoFrame() {
     ClearVideoAssembly();
     assemblyState_ = AssemblyState::RejectedTimestamp;
-    const auto now = std::chrono::steady_clock::now();
-    BeginVideoRecovery(now);
-    if (now - lastIdrRequestTime_ >= std::chrono::milliseconds(150)) {
-        lastIdrRequestTime_ = now;
-        RequestIDR();
-    }
+    BeginVideoRecovery(std::chrono::steady_clock::now());
 }
 
 void WebRTCClient::BeginVideoRecovery(std::chrono::steady_clock::time_point now) {
     const auto previous = videoInputState_;
     videoInputState_ = VideoInputState::WaitingForIDR;
     hevcRecovery_ = {};
-    if (previous != VideoInputState::WaitingForIDR) waitingForIDRSince_ = now;
+    {
+        std::lock_guard lock(idrRequestMutex_);
+        if (!idrRequest_.waiting) {
+            idrRequest_.waiting = true;
+            idrRequest_.urgent = true;
+            sessionExecutor_.ScheduleEarlier(now);
+        }
+    }
     if (previous == VideoInputState::Decoding && decoderResetCallback_) decoderResetCallback_();
 }
 
@@ -2866,6 +2866,12 @@ void WebRTCClient::Shutdown() noexcept {
 void WebRTCClient::CloseSession() noexcept {
     const auto session = session_.exchange(nullptr);
     if (session) session->Retire();
+    sessionExecutor_.CancelDeadline();
+    {
+        std::lock_guard lock(idrRequestMutex_);
+        idrRequest_ = {};
+    }
+    watchdogResetRequested_.store(false, std::memory_order_relaxed);
     videoInputState_ = VideoInputState::Stopped;
     if (session && decoderResetCallback_) decoderResetCallback_();
     connected_ = false;
@@ -3020,13 +3026,57 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK");
 }
 
-void WebRTCClient::RequestIDR() {
+void WebRTCClient::RecordVideoProgress(bool startsGeneration) {
+    std::lock_guard lock(idrRequestMutex_);
+    idrRequest_.lastFrame = std::chrono::steady_clock::now();
+    if (startsGeneration) {
+        idrRequest_.waiting = false;
+        watchdogResetRequested_.store(false, std::memory_order_relaxed);
+    }
+}
+
+void WebRTCClient::OnIdrDeadline() {
+    if (!session_.load()) return;
+
+    const auto now = std::chrono::steady_clock::now();
+    bool watchdogExpired = false;
+    {
+        std::lock_guard lock(idrRequestMutex_);
+        if (!idrRequest_.waiting) {
+            const auto deadline = idrRequest_.lastFrame + VIDEO_WATCHDOG_INTERVAL;
+            if (now < deadline) {
+                sessionExecutor_.ScheduleEarlier(deadline);
+                return;
+            }
+            idrRequest_.waiting = true;
+            idrRequest_.urgent = true;
+            watchdogResetRequested_.store(true, std::memory_order_release);
+            watchdogExpired = true;
+        }
+
+        const auto deadline = idrRequest_.urgent ?
+            idrRequest_.lastAttempt + IDR_MIN_INTERVAL : idrRequest_.retryAt;
+        if (now < deadline) {
+            sessionExecutor_.ScheduleEarlier(deadline);
+            return;
+        }
+        idrRequest_.urgent = false;
+        idrRequest_.lastAttempt = now;
+    }
+    if (watchdogExpired) std::cerr << "[WebRTC] Video watchdog expired, requesting IDR" << std::endl;
+
+    bool queued = false;
     if (auto control = controlChannel_.load(); control && control->isOpen()) {
         ControlCommandMessage msg;
         msg.command = ControlCommandType::RequestIDR;
         const auto bytes = WriteProtocolMessage(msg);
-        TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR");
+        queued = TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR") != RtcSendResult::Failed;
     }
+
+    std::lock_guard lock(idrRequestMutex_);
+    idrRequest_.retryAt = now + (queued ? IDR_RETRY_INTERVAL : IDR_MIN_INTERVAL);
+    sessionExecutor_.ScheduleEarlier(idrRequest_.waiting ? idrRequest_.retryAt :
+                                     idrRequest_.lastFrame + VIDEO_WATCHDOG_INTERVAL);
 }
 
 ```
@@ -3952,6 +4002,7 @@ RtcSendResult TrySendRtc(Sender& sender, Payload&& payload, const char* operatio
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -3960,6 +4011,7 @@ RtcSendResult TrySendRtc(Sender& sender, Payload&& payload, const char* operatio
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -4024,30 +4076,43 @@ public:
 
     ~SessionExecutor() { Stop(); }
 
-    void Start(std::function<void()> closeSession) {
+    void Start(std::function<void()> closeSession, std::function<void()> onDeadline = {}) {
         auto mailbox = std::make_shared<Mailbox>();
-        worker_ = std::thread([mailbox, closeSession = std::move(closeSession)] {
+        worker_ = std::thread([mailbox, closeSession = std::move(closeSession), onDeadline = std::move(onDeadline)] {
             std::deque<std::function<void()>> discarded;
             for (;;) {
                 std::function<void()> task;
                 bool stopping;
+                bool deadlineDue = false;
                 {
                     std::unique_lock lock(mailbox->mutex);
-                    mailbox->ready.wait(lock, [&] {
-                        return mailbox->stopping || mailbox->overflow || !mailbox->tasks.empty();
-                    });
+                    while (!mailbox->stopping && !mailbox->overflow && mailbox->tasks.empty()) {
+                        const auto deadline = mailbox->deadline;
+                        if (!deadline) {
+                            mailbox->ready.wait(lock);
+                        } else if (*deadline > std::chrono::steady_clock::now()) {
+                            mailbox->ready.wait_until(lock, *deadline);
+                        } else {
+                            break;
+                        }
+                    }
                     stopping = mailbox->stopping;
                     if (stopping || mailbox->overflow) {
                         discarded.swap(mailbox->tasks);
+                        mailbox->deadline.reset();
+                    } else if (mailbox->deadline && *mailbox->deadline <= std::chrono::steady_clock::now()) {
+                        mailbox->deadline.reset();
+                        deadlineDue = true;
                     } else {
                         task = std::move(mailbox->tasks.front());
                         mailbox->tasks.pop_front();
                     }
                 }
 
-                if (task) {
+                if (task || deadlineDue) {
                     try {
-                        task();
+                        if (task) task();
+                        else if (onDeadline) onDeadline();
                     } catch (const std::exception& error) {
                         std::cerr << "[WebRTC] Session operation failed: " << error.what() << '\n';
                         closeSession();
@@ -4067,6 +4132,28 @@ public:
             }
         });
         mailbox_.store(std::move(mailbox));
+    }
+
+    void ScheduleEarlier(std::chrono::steady_clock::time_point deadline) {
+        if (auto mailbox = mailbox_.load()) {
+            {
+                std::lock_guard lock(mailbox->mutex);
+                if (mailbox->stopping || mailbox->overflow ||
+                    (mailbox->deadline && *mailbox->deadline <= deadline)) return;
+                mailbox->deadline = deadline;
+            }
+            mailbox->ready.notify_one();
+        }
+    }
+
+    void CancelDeadline() {
+        if (auto mailbox = mailbox_.load()) {
+            {
+                std::lock_guard lock(mailbox->mutex);
+                mailbox->deadline.reset();
+            }
+            mailbox->ready.notify_one();
+        }
     }
 
     void Stop() {
@@ -4112,6 +4199,7 @@ private:
         std::mutex mutex;
         std::condition_variable ready;
         std::deque<std::function<void()>> tasks;
+        std::optional<std::chrono::steady_clock::time_point> deadline;
         bool overflow{false};
         bool stopping{false};
     };
@@ -4774,7 +4862,7 @@ struct EncoderConfig {
     uint32_t maxBitRate{15'000'000};
     uint32_t vbvBufferSize{1'500'000};
     uint32_t gopLength{60};
-    bool enableIntraRefresh{true};
+    bool enableIntraRefresh{false};
     uint32_t intraRefreshPeriod{60};
     uint32_t intraRefreshDuration{10};
 };
@@ -4924,7 +5012,12 @@ public:
     void ProcessSignalingMessage(const std::string& msg);
     void OnSignalingDisconnected();
     
-    bool SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs = 0);
+    struct VideoSubmission {
+        bool submitted{false};
+        bool recoveryPoint{false};
+    };
+
+    VideoSubmission SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs);
     void SendAudioFrame(const uint8_t* data, size_t size);
     void SendCursorShape(const CursorShapeMessage& shape, const uint8_t* data);
     void SendCursorPosition(const CursorPositionMessage& pos);
@@ -5040,9 +5133,6 @@ void ConfigureEncoderRates(EncoderConfig& config, VideoRates rates) {
     config.bitRate = rates.bitrateBps;
     config.maxBitRate = static_cast<uint32_t>(rates.bitrateBps * 1.25);
     config.vbvBufferSize = static_cast<uint32_t>(rates.bitrateBps / rates.fps * 1.5);
-    config.enableIntraRefresh = true;
-    config.intraRefreshPeriod = rates.fps * 2;
-    config.intraRefreshDuration = rates.fps / 2;
 }
 
 std::atomic<bool> stopRequested{false};
@@ -5164,17 +5254,14 @@ int main() {
         });
 
         bool forceIDR = true;
-        std::atomic<bool> cursorResendRequested{false};
-        auto lastIdrRequestTime = std::chrono::steady_clock::now();
+        std::atomic<bool> idrRequested{false};
+        bool resendCursorForIdr = false;
+        auto nextIdrAttempt = std::chrono::steady_clock::time_point{};
+        constexpr auto IDR_ATTEMPT_INTERVAL = std::chrono::milliseconds(200);
 
         streamer.SetControlCallback([&](ControlCommandType cmd) {
             if (cmd == ControlCommandType::RequestIDR) {
-                auto now = std::chrono::steady_clock::now();
-                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastIdrRequestTime).count();
-                if (elapsedMs >= 200) {
-                    cursorResendRequested.store(true, std::memory_order_relaxed);
-                    lastIdrRequestTime = now;
-                }
+                idrRequested.store(true, std::memory_order_relaxed);
             }
         });
 
@@ -5240,19 +5327,20 @@ int main() {
         std::atomic<uint64_t> capturedFramesCount{0};
         std::atomic<uint64_t> lastSendTimestampMs{0};
         std::atomic<uint64_t> sendFailsCount{0};
-        bool frameSubmitted = false;
+        bool recoveryFrameSubmitted = false;
 
         encoder.SetEncodedFrameCallback([&](const uint8_t* data, size_t size) {
             if (!streamer.IsPeerConnected()) {
                 forceIDR = true;
                 return;
             }
-            if (!streamer.SendVideoFrame(data, size, currentCaptureTimestampUs.load(std::memory_order_relaxed))) {
+            const auto sent = streamer.SendVideoFrame(data, size, currentCaptureTimestampUs.load(std::memory_order_relaxed));
+            if (!sent.submitted) {
                 sendFailsCount.fetch_add(1, std::memory_order_relaxed);
                 forceIDR = true;
                 return;
             }
-            frameSubmitted = true;
+            recoveryFrameSubmitted = sent.recoveryPoint;
             sentFrames.fetch_add(1, std::memory_order_relaxed);
             const auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -5263,8 +5351,15 @@ int main() {
             const auto timestampUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 now.time_since_epoch()).count());
             currentCaptureTimestampUs.store(timestampUs, std::memory_order_relaxed);
-            frameSubmitted = false;
-            const bool requestIdr = forceIDR && streamer.IsPeerConnected();
+            recoveryFrameSubmitted = false;
+            const bool requestIdr = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
+            if (requestIdr) {
+                nextIdrAttempt = now + IDR_ATTEMPT_INTERVAL;
+                if (resendCursorForIdr) {
+                    capturer.ResendCursorState();
+                    resendCursorForIdr = false;
+                }
+            }
             const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
             if (result.status == EncodeStatus::Fatal) {
                 std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
@@ -5275,7 +5370,7 @@ int main() {
             }
             if (result.status == EncodeStatus::Retry) {
                 forceIDR = true;
-            } else if (result.isIdr && frameSubmitted) {
+            } else if (result.isIdr && recoveryFrameSubmitted) {
                 forceIDR = false;
             }
             return result.status;
@@ -5291,6 +5386,7 @@ int main() {
                 return false;
             }
             forceIDR = true;
+            nextIdrAttempt = {};
             return true;
         };
 
@@ -5380,7 +5476,7 @@ int main() {
         const std::unique_ptr<WebRTCStreamer, decltype(stopNetwork)> networkScope(&streamer, stopNetwork);
         signaling.Connect();
         audioCapturer.Start();
-        std::cout << "[Host] Pipeline ready and running..." << std::endl;
+        std::cout << "[Host] IDR-only video pipeline ready and running..." << std::endl;
 
         constexpr auto kKeepAliveInterval = std::chrono::milliseconds(100);
         auto lastEncodeTime = std::chrono::steady_clock::now();
@@ -5409,9 +5505,8 @@ int main() {
             const auto rates = desiredVideoRates.load(std::memory_order_relaxed);
             if (rates.fps != encConfig.frameRateNum) {
                 updateEncoderRates(rates);
-                std::cout << "[Host] Soft Intra-Refresh WAN Pipeline: " << rates.fps << " FPS, "
-                          << (rates.bitrateBps / 1'000'000) << " Mbps (Duration: "
-                          << encConfig.intraRefreshDuration << " frames)" << std::endl;
+                std::cout << "[Host] IDR-only video pipeline: " << rates.fps << " FPS, "
+                          << (rates.bitrateBps / 1'000'000) << " Mbps" << std::endl;
 
                 if (!restartVideoPipeline()) {
                     return -1;
@@ -5421,9 +5516,9 @@ int main() {
                 encoder.SetBitrate(rates.bitrateBps);
             }
 
-            if (cursorResendRequested.exchange(false, std::memory_order_relaxed)) {
-                capturer.ResendCursorState();
+            if (idrRequested.exchange(false, std::memory_order_relaxed)) {
                 forceIDR = true;
+                resendCursorForIdr = true;
             }
 
             ComPtr<ID3D11Texture2D> capturedTexture;
@@ -5455,7 +5550,8 @@ int main() {
             if (status == CaptureStatus::Error) return -1;
             if (status == CaptureStatus::Timeout) {
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
-                if (elapsedSinceLast >= kKeepAliveInterval) {
+                const bool idrDue = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
+                if (elapsedSinceLast >= kKeepAliveInterval || idrDue) {
                     const auto result = encodeVideoFrame(now, true);
                     if (result == EncodeStatus::Stopped) return 0;
                     if (result == EncodeStatus::Fatal) return -1;
@@ -6725,8 +6821,8 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     encodeConfig_.rcParams.lookaheadDepth = 0;
     encodeConfig_.rcParams.zeroReorderDelay = 1;
 
+    encodeConfig_.encodeCodecConfig.hevcConfig.enableIntraRefresh = config_.enableIntraRefresh ? 1u : 0u;
     if (config_.enableIntraRefresh) {
-        encodeConfig_.encodeCodecConfig.hevcConfig.enableIntraRefresh = 1;
         encodeConfig_.encodeCodecConfig.hevcConfig.intraRefreshPeriod = config_.intraRefreshPeriod;
         encodeConfig_.encodeCodecConfig.hevcConfig.intraRefreshCnt = config_.intraRefreshDuration;
     }
@@ -7298,6 +7394,7 @@ void SignalingClient::SendText(const std::string& message) {
 #include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <windows.h>
@@ -7617,10 +7714,11 @@ bool WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, b
     return videoTrack_->send(std::move(bin));
 }
 
-bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs) {
+WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size,
+                                                               uint64_t captureTimestampUs) {
     SessionGate::Operation operation(session_.load());
     if (!operation || !peerConnected_ || !videoTrack_ || !videoTrack_->isOpen() || !data || size == 0) {
-        return false;
+        return {};
     }
 
     try {
@@ -7664,16 +7762,31 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
         if (inNal && size > prevNalPayloadStart) {
             nals.push_back({prevNalPayloadStart, size - prevNalPayloadStart});
         }
-        if (nals.empty()) return false;
+        if (nals.empty()) return {};
 
+        constexpr uint8_t VPS = 32;
+        constexpr uint8_t PPS = 34;
+        constexpr uint8_t IDR_W_RADL = 19;
+        constexpr uint8_t IDR_N_LP = 20;
+        std::array<bool, PPS - VPS + 1> parameterSets{};
+        bool sawVideoNal = false;
+        bool recoveryPoint = false;
         bool allPacketsSent = true;
         for (size_t nalIdx = 0; nalIdx < nals.size(); ++nalIdx) {
             const auto& nal = nals[nalIdx];
-            if (nal.payloadSize < 2) return false;
+            if (nal.payloadSize < 2) return {};
 
             const uint8_t* nalData = data + nal.payloadOffset;
+            const uint8_t nalType = (nalData[0] >> 1) & 0x3F;
             size_t nalSize = nal.payloadSize;
             bool isLastNal = (nalIdx == nals.size() - 1);
+            if (nalType >= VPS && nalType <= PPS) {
+                parameterSets[nalType - VPS] = true;
+            } else if (nalType < VPS && !sawVideoNal) {
+                sawVideoNal = true;
+                recoveryPoint = (nalType == IDR_W_RADL || nalType == IDR_N_LP) &&
+                    std::all_of(parameterSets.begin(), parameterSets.end(), [](bool present) { return present; });
+            }
 
             if (nalSize <= ProtocolLimits::RTP_PAYLOAD_BYTES) {
                 bool marker = isLastNal;
@@ -7681,8 +7794,6 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
             } else {
                 uint8_t nalHeader0 = nalData[0];
                 uint8_t nalHeader1 = nalData[1];
-                uint8_t nalType = (nalHeader0 >> 1) & 0x3F;
-
                 uint8_t payloadHdr0 = (nalHeader0 & 0x81) | (49 << 1);
                 uint8_t payloadHdr1 = nalHeader1;
 
@@ -7712,12 +7823,12 @@ bool WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size, uint64_t c
             }
         }
 
-        return allPacketsSent;
+        return {allPacketsSent, allPacketsSent && recoveryPoint};
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Host WARNING] SendVideoFrame: " << e.what() << std::endl;
-        return false;
+        return {};
     } catch (...) {
-        return false;
+        return {};
     }
 }
 

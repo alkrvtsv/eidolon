@@ -181,8 +181,8 @@ bool NVENCEncoder::Initialize(ID3D11Device* device, const EncoderConfig& config)
     encodeConfig_.rcParams.lookaheadDepth = 0;
     encodeConfig_.rcParams.zeroReorderDelay = 1;
 
+    encodeConfig_.encodeCodecConfig.hevcConfig.enableIntraRefresh = config_.enableIntraRefresh ? 1u : 0u;
     if (config_.enableIntraRefresh) {
-        encodeConfig_.encodeCodecConfig.hevcConfig.enableIntraRefresh = 1;
         encodeConfig_.encodeCodecConfig.hevcConfig.intraRefreshPeriod = config_.intraRefreshPeriod;
         encodeConfig_.encodeCodecConfig.hevcConfig.intraRefreshCnt = config_.intraRefreshDuration;
     }

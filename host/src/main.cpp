@@ -31,9 +31,6 @@ void ConfigureEncoderRates(EncoderConfig& config, VideoRates rates) {
     config.bitRate = rates.bitrateBps;
     config.maxBitRate = static_cast<uint32_t>(rates.bitrateBps * 1.25);
     config.vbvBufferSize = static_cast<uint32_t>(rates.bitrateBps / rates.fps * 1.5);
-    config.enableIntraRefresh = true;
-    config.intraRefreshPeriod = rates.fps * 2;
-    config.intraRefreshDuration = rates.fps / 2;
 }
 
 std::atomic<bool> stopRequested{false};
@@ -377,7 +374,7 @@ int main() {
         const std::unique_ptr<WebRTCStreamer, decltype(stopNetwork)> networkScope(&streamer, stopNetwork);
         signaling.Connect();
         audioCapturer.Start();
-        std::cout << "[Host] Pipeline ready and running..." << std::endl;
+        std::cout << "[Host] IDR-only video pipeline ready and running..." << std::endl;
 
         constexpr auto kKeepAliveInterval = std::chrono::milliseconds(100);
         auto lastEncodeTime = std::chrono::steady_clock::now();
@@ -406,9 +403,8 @@ int main() {
             const auto rates = desiredVideoRates.load(std::memory_order_relaxed);
             if (rates.fps != encConfig.frameRateNum) {
                 updateEncoderRates(rates);
-                std::cout << "[Host] Soft Intra-Refresh WAN Pipeline: " << rates.fps << " FPS, "
-                          << (rates.bitrateBps / 1'000'000) << " Mbps (Duration: "
-                          << encConfig.intraRefreshDuration << " frames)" << std::endl;
+                std::cout << "[Host] IDR-only video pipeline: " << rates.fps << " FPS, "
+                          << (rates.bitrateBps / 1'000'000) << " Mbps" << std::endl;
 
                 if (!restartVideoPipeline()) {
                     return -1;

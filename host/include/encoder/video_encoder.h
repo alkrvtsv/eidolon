@@ -13,7 +13,7 @@ struct EncoderConfig {
     uint32_t maxBitRate{15'000'000};
     uint32_t vbvBufferSize{1'500'000};
     uint32_t gopLength{60};
-    bool enableIntraRefresh{true};
+    bool enableIntraRefresh{false};
     uint32_t intraRefreshPeriod{60};
     uint32_t intraRefreshDuration{10};
 };
