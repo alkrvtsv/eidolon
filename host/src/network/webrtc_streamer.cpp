@@ -57,6 +57,8 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
         if (peerConnected_ && controlCallback_) {
             controlCallback_(ControlCommandType::RequestIDR);
         }
+        if (peerConnected_) wlan_.Start(*pc_);
+        else wlan_.Stop();
     }));
 
     rtc::Description::Video media("video", rtc::Description::Direction::SendOnly);
@@ -192,6 +194,7 @@ void WebRTCStreamer::Shutdown() noexcept {
 
 void WebRTCStreamer::CloseSession() noexcept {
     SetPeerConnected(false);
+    wlan_.Stop();
     if (auto session = session_.exchange(nullptr)) {
         session->Retire();
     }

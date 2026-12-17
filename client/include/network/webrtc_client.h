@@ -3,6 +3,7 @@
 #include "network/hevc_recovery.h"
 #include "protocol.h"
 #include "session_execution.h"
+#include "wlan_session.h"
 #include <rtc/rtc.hpp>
 #include <memory>
 #include <functional>
@@ -114,6 +115,7 @@ private:
     std::shared_ptr<rtc::DataChannel> cursorChannel_;
     std::atomic<std::shared_ptr<rtc::DataChannel>> controlChannel_;
 
+    WlanSession wlan_{WlanSession::Role::Client};
     SessionExecutor sessionExecutor_;
     std::atomic<std::shared_ptr<SessionGate>> session_;
     std::atomic<bool> connected_{false};

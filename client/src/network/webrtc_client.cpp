@@ -114,6 +114,8 @@ void WebRTCClient::RecreatePeerConnection() {
     pc_->onStateChange(sessionExecutor_.Bind(session, [this](rtc::PeerConnection::State state) {
         std::cout << "[WebRTC Client] State: " << state << std::endl;
         connected_ = (state == rtc::PeerConnection::State::Connected);
+        if (connected_) wlan_.Start(*pc_);
+        else wlan_.Stop();
 
         if (connected_) {
             restartRequested_ = false;
@@ -452,6 +454,7 @@ void WebRTCClient::CloseSession() noexcept {
     videoInputState_ = VideoInputState::Stopped;
     if (session && decoderResetCallback_) decoderResetCallback_();
     connected_ = false;
+    wlan_.Stop();
     hasRemoteDescription_ = false;
     restartRequested_ = false;
     signalingSessionId_.clear();
