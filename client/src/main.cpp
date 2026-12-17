@@ -48,10 +48,26 @@ struct FrameTiming {
 
 enum class VideoDecodeState { WaitingForIDR, Resetting, Decoding };
 static constexpr uint64_t INITIAL_VIDEO_GENERATION = 1;
-static constexpr size_t VIDEO_QUEUE_DEPTH_LIMIT = 6;
+static constexpr size_t VIDEO_QUEUE_DEPTH_LIMIT = 12;
 static constexpr size_t VIDEO_QUEUE_CATCH_UP_DEPTH = 2;
-static constexpr unsigned MAX_CONSECUTIVE_PRESENT_SKIPS = 2;
+static constexpr auto VIDEO_CATCH_UP_BUDGET = std::chrono::milliseconds(8);
 static constexpr auto VIDEO_QUEUE_AGE_LIMIT = std::chrono::milliseconds(50);
+
+struct VideoCatchUp {
+    size_t skipped = 0;
+    std::chrono::steady_clock::time_point deadline{};
+
+    bool ShouldSkipPresent(size_t pending, std::chrono::steady_clock::time_point now) {
+        if (pending == 0) return false;
+        if (skipped == 0) {
+            if (pending < VIDEO_QUEUE_CATCH_UP_DEPTH) return false;
+            deadline = now + VIDEO_CATCH_UP_BUDGET;
+        }
+        if (now >= deadline || skipped >= VIDEO_QUEUE_DEPTH_LIMIT - 1) return false;
+        ++skipped;
+        return true;
+    }
+};
 
 static void EnableHighDPI() {
     typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
@@ -259,8 +275,8 @@ int main(int argc, char* argv[]) try {
     std::atomic<uint64_t> recoveryGeneration{INITIAL_VIDEO_GENERATION};
     std::atomic<uint64_t> abandonedVideoGeneration{0};
     uint64_t activeDecodeGeneration = 0;
-    bool presentDecodedFrames = true;
-    bool presentedThisDecode = false;
+    SPSCQueue<EncodedVideoPacket, VIDEO_QUEUE_DEPTH_LIMIT> videoQueue;
+    VideoCatchUp catchUp;
     bool presentationSlotReady = false;
     std::chrono::steady_clock::time_point presentationDeadline{};
     std::chrono::steady_clock::time_point queuedAt{};
@@ -282,7 +298,7 @@ int main(int argc, char* argv[]) try {
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
-        if (!presentDecodedFrames) {
+        if (catchUp.ShouldSkipPresent(videoQueue.Size(), std::chrono::steady_clock::now())) {
             ++depthSkips;
             return;
         }
@@ -332,7 +348,7 @@ int main(int argc, char* argv[]) try {
         }
         if (status != S_OK) return;
 
-        presentedThisDecode = true;
+        catchUp = {};
         ++presentedFrames;
         clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
         const auto presentedAt = std::chrono::steady_clock::now();
@@ -402,7 +418,6 @@ int main(int argc, char* argv[]) try {
         }
     });
 
-    SPSCQueue<EncodedVideoPacket, 32> videoQueue;
     HANDLE videoEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!videoEvent) {
         std::cerr << "[Client ERROR] CreateEventW failed: " << GetLastError() << std::endl;
@@ -459,7 +474,6 @@ int main(int argc, char* argv[]) try {
         auto lastFpsTime = std::chrono::steady_clock::now();
         uint64_t decoderGeneration = INITIAL_VIDEO_GENERATION;
         auto decoderState = VideoDecodeState::WaitingForIDR;
-        unsigned consecutivePresentSkips = 0;
         auto applyPendingReset = [&]() {
             const auto requested = recoveryGeneration.load(std::memory_order_acquire);
             if (decoderGeneration != requested) {
@@ -474,7 +488,7 @@ int main(int argc, char* argv[]) try {
                 ++decoderResets;
                 decoderGeneration = requested;
                 decoderState = VideoDecodeState::WaitingForIDR;
-                consecutivePresentSkips = 0;
+                catchUp = {};
             }
             return true;
         };
@@ -563,9 +577,6 @@ int main(int argc, char* argv[]) try {
             }
             const auto queuedDepth = videoQueue.Size();
             queueAgeMs = std::chrono::duration<double, std::milli>(dequeuedAt - queuedAt).count();
-            presentDecodedFrames = queuedDepth < VIDEO_QUEUE_CATCH_UP_DEPTH ||
-                                   consecutivePresentSkips >= MAX_CONSECUTIVE_PRESENT_SKIPS;
-            presentedThisDecode = false;
 
             metrics.frameSizeKb = static_cast<float>(pkt.data.size() - AV_INPUT_BUFFER_PADDING_SIZE) / 1024.0f;
             metrics.videoQueueSize = queuedDepth;
@@ -589,11 +600,6 @@ int main(int argc, char* argv[]) try {
                 abandonedVideoGeneration.store(decoderGeneration, std::memory_order_release);
             } else {
                 decoderState = VideoDecodeState::Decoding;
-            }
-            if (presentedThisDecode) {
-                consecutivePresentSkips = 0;
-            } else if (consecutivePresentSkips < MAX_CONSECUTIVE_PRESENT_SKIPS) {
-                ++consecutivePresentSkips;
             }
         } else {
             auto nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
