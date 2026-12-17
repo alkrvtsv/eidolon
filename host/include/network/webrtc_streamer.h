@@ -27,6 +27,8 @@ public:
     struct VideoSubmission {
         bool submitted{false};
         bool recoveryPoint{false};
+        uint32_t rtpTimestamp{0};
+        size_t packetCount{0};
     };
 
     VideoSubmission SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs);

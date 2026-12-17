@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "mmcss.h"
+#include "spsc_queue.h"
 #include "capture/dxgi_capturer.h"
 #include "color_converter/d3d11_video_processor.h"
 #include "encoder/nvenc_encoder.h"
@@ -9,6 +10,9 @@
 #include "network/webrtc_streamer.h"
 #include <rtc/rtc.hpp>
 #include <iostream>
+#include <fstream>
+#include <system_error>
+#include <iomanip>
 #include <thread>
 #include <atomic>
 #include <chrono>
@@ -19,6 +23,72 @@
 #pragma comment(lib, "winmm.lib")
 
 namespace {
+
+using VideoClock = std::chrono::steady_clock;
+using VideoMilliseconds = std::chrono::duration<double, std::milli>;
+
+struct HostFrameSample {
+    VideoClock::time_point capturedAt{};
+    VideoClock::time_point sentAt{};
+    NVENCEncoder::FrameTimings timings{};
+    WebRTCStreamer::VideoSubmission submission{};
+    double convertMs{0};
+    double sendMs{0};
+    size_t frameBytes{0};
+    bool idr{false};
+    bool repeat{false};
+    uint64_t droppedSamples{0};
+};
+
+constexpr size_t HOST_SAMPLE_CAPACITY = 1024;
+using HostSampleQueue = SPSCQueue<HostFrameSample, HOST_SAMPLE_CAPACITY>;
+
+void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue) noexcept {
+    try {
+        constexpr std::streamoff MAX_LOG_BYTES = 64 * 1024 * 1024;
+        std::ofstream file;
+        file.exceptions(std::ios::badbit | std::ios::failbit);
+        file.open("host_perf_log.csv", std::ios::app | std::ios::ate);
+        if (file.tellp() == std::streampos(0)) {
+            file << "rtp_timestamp,capture_interval_ms,convert_ms,gpu_wait_ms,encode_picture_ms,lock_bitstream_ms,"
+                    "frame_bytes,rtp_packets,send_ms,send_interval_ms,idr,repeat_frame,log_drops_total\n";
+        }
+        file << std::fixed << std::setprecision(4);
+        VideoClock::time_point lastCapture{};
+        VideoClock::time_point lastSend{};
+        bool havePrevious = false;
+        for (;;) {
+            if (file.tellp() >= std::streampos(MAX_LOG_BYTES)) {
+                std::cerr << "[Host] host_perf_log.csv reached the size limit, logging stopped\n";
+                return;
+            }
+            const bool stopping = stop.stop_requested();
+            HostFrameSample sample;
+            size_t count = 0;
+            while (count < HOST_SAMPLE_CAPACITY && queue.Pop(sample)) {
+                const double captureInterval = havePrevious ?
+                    VideoMilliseconds(sample.capturedAt - lastCapture).count() : 0.0;
+                const double sendInterval = havePrevious ?
+                    VideoMilliseconds(sample.sentAt - lastSend).count() : 0.0;
+                file << sample.submission.rtpTimestamp << ',' << captureInterval << ',' << sample.convertMs << ','
+                     << sample.timings.gpuWaitMs << ',' << sample.timings.encodePictureMs << ','
+                     << sample.timings.lockBitstreamMs << ',' << sample.frameBytes << ','
+                     << sample.submission.packetCount << ',' << sample.sendMs << ',' << sendInterval << ','
+                     << sample.idr << ',' << sample.repeat << ',' << sample.droppedSamples << '\n';
+                lastCapture = sample.capturedAt;
+                lastSend = sample.sentAt;
+                havePrevious = true;
+                ++count;
+            }
+            file.flush();
+            if (stopping) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        file.close();
+    } catch (const std::exception& error) {
+        std::cerr << "[Host] CSV logging stopped: " << error.what() << '\n';
+    }
+}
 
 struct VideoRates {
     uint32_t fps{60};
@@ -226,13 +296,33 @@ int main() {
         std::atomic<uint64_t> lastSendTimestampMs{0};
         std::atomic<uint64_t> sendFailsCount{0};
         bool recoveryFrameSubmitted = false;
+        HostSampleQueue samples;
+        HostFrameSample sample;
+        uint64_t droppedSamples = 0;
+        std::atomic<bool> logging{true};
+        std::jthread sampleWriter;
+        try {
+            sampleWriter = std::jthread([&](std::stop_token stop) {
+                WriteHostSamples(stop, samples);
+                logging.store(false, std::memory_order_relaxed);
+            });
+        } catch (const std::system_error& error) {
+            logging.store(false, std::memory_order_relaxed);
+            std::cerr << "[Host] Cannot start CSV logging: " << error.what() << '\n';
+        }
 
         encoder.SetEncodedFrameCallback([&](const uint8_t* data, size_t size) {
             if (!streamer.IsPeerConnected()) {
                 forceIDR = true;
                 return;
             }
-            const auto sent = streamer.SendVideoFrame(data, size, currentCaptureTimestampUs.load(std::memory_order_relaxed));
+            const auto captureUs = currentCaptureTimestampUs.load(std::memory_order_relaxed);
+            const auto sendStart = VideoClock::now();
+            const auto sent = streamer.SendVideoFrame(data, size, captureUs);
+            sample.sentAt = VideoClock::now();
+            sample.sendMs = VideoMilliseconds(sample.sentAt - sendStart).count();
+            sample.submission = sent;
+            sample.frameBytes = size;
             if (!sent.submitted) {
                 sendFailsCount.fetch_add(1, std::memory_order_relaxed);
                 forceIDR = true;
@@ -245,11 +335,12 @@ int main() {
             lastSendTimestampMs.store(nowMs, std::memory_order_relaxed);
         });
 
-        auto encodeVideoFrame = [&](std::chrono::steady_clock::time_point now, bool repeatFrame) {
+        auto encodeVideoFrame = [&](VideoClock::time_point now, bool repeatFrame, double convertMs) {
             const auto timestampUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                 now.time_since_epoch()).count());
             currentCaptureTimestampUs.store(timestampUs, std::memory_order_relaxed);
             recoveryFrameSubmitted = false;
+            sample.submission = {};
             const bool requestIdr = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
             if (requestIdr) {
                 nextIdrAttempt = now + IDR_ATTEMPT_INTERVAL;
@@ -259,6 +350,16 @@ int main() {
                 }
             }
             const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
+            if (result.status == EncodeStatus::FrameReady && sample.submission.submitted &&
+                logging.load(std::memory_order_relaxed)) {
+                sample.capturedAt = now;
+                sample.timings = encoder.GetFrameTimings();
+                sample.convertMs = convertMs;
+                sample.idr = result.isIdr;
+                sample.repeat = repeatFrame;
+                sample.droppedSamples = droppedSamples;
+                if (!samples.Push(sample)) ++droppedSamples;
+            }
             if (result.status == EncodeStatus::Fatal) {
                 std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
                 return result.status;
@@ -428,7 +529,14 @@ int main() {
                 capturedFramesCount.fetch_add(1, std::memory_order_relaxed);
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
                 const bool shouldEncode = elapsedSinceLast.count() >= sessionMinIntervalUs;
-                const bool converted = !shouldEncode || converter.ConvertTo(capturedTexture.Get(), encoder.GetNextInputTexture());
+                bool converted = false;
+                double convertMs = 0.0;
+                if (shouldEncode) {
+                    auto* target = encoder.GetNextInputTexture();
+                    const auto convertStart = VideoClock::now();
+                    converted = converter.ConvertTo(capturedTexture.Get(), target);
+                    convertMs = VideoMilliseconds(VideoClock::now() - convertStart).count();
+                }
                 capturedTexture.Reset();
                 status = capturer.ReleaseFrame();
                 if (status == CaptureStatus::Success && shouldEncode) {
@@ -436,7 +544,7 @@ int main() {
                         std::cerr << "[Host ERROR] Desktop frame conversion failed\n";
                         return -1;
                     }
-                    const auto result = encodeVideoFrame(now, false);
+                    const auto result = encodeVideoFrame(now, false, convertMs);
                     if (result == EncodeStatus::Stopped) return 0;
                     if (result == EncodeStatus::Fatal) return -1;
                     lastEncodeTime = now;
@@ -450,7 +558,7 @@ int main() {
                 auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
                 const bool idrDue = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
                 if (elapsedSinceLast >= kKeepAliveInterval || idrDue) {
-                    const auto result = encodeVideoFrame(now, true);
+                    const auto result = encodeVideoFrame(now, true, 0.0);
                     if (result == EncodeStatus::Stopped) return 0;
                     if (result == EncodeStatus::Fatal) return -1;
                     lastEncodeTime = now;

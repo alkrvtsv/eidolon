@@ -5,6 +5,7 @@
 #include <iostream>
 
 WebRTCClient::WebRTCClient() {
+    frameArrivals_.reserve(ProtocolLimits::RTP_SEQUENCE_WINDOW);
     lastFeedbackTime_ = std::chrono::steady_clock::now();
 }
 
@@ -169,6 +170,7 @@ void WebRTCClient::CheckAndSendFeedback() {
 }
 
 void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
+    const auto receivedAt = std::chrono::steady_clock::now();
     if (!data || size < ProtocolLimits::RTP_HEADER_BYTES + 2 ||
         size > ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES) return;
 
@@ -197,7 +199,14 @@ void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
         return;
     }
 
-    reorderBuffer_[seq].assign(data, data + size);
+    auto [entry, inserted] = reorderBuffer_.try_emplace(seq);
+    auto& packet = entry->second;
+    packet.bytes.assign(data, data + size);
+    if (inserted) {
+        packet.receivedAt = receivedAt;
+        packet.arrivedAhead = seq != nextExpectedSeq_;
+        if (packet.arrivedAhead) ++networkMetrics_.reorderedTotal;
+    }
     DrainReorderBuffer();
 }
 
@@ -209,7 +218,7 @@ void WebRTCClient::DrainReorderBuffer() {
         uint16_t seq = it->first;
 
         if (seq == nextExpectedSeq_) {
-            ProcessOrderedPacket(it->second.data(), it->second.size());
+            ProcessOrderedPacket(it->second);
             nextExpectedSeq_ = static_cast<uint16_t>(nextExpectedSeq_ + 1);
             reorderBuffer_.erase(it);
             hasGapDetected_ = false;
@@ -238,7 +247,7 @@ void WebRTCClient::DrainReorderBuffer() {
                           << nextExpectedSeq_ << ", advancing to: " << seq
                           << " (Total lost: " << networkMetrics_.lostPacketsTotal << ")" << std::endl;
 
-                ProcessOrderedPacket(it->second.data(), it->second.size());
+                ProcessOrderedPacket(it->second);
                 nextExpectedSeq_ = static_cast<uint16_t>(seq + 1);
                 reorderBuffer_.erase(it);
             } else {
@@ -258,6 +267,8 @@ void WebRTCClient::ClearVideoAssembly() noexcept {
     fuBuffer_.clear();
     assemblyState_ = AssemblyState::Empty;
     framePacketCount_ = 0;
+    frameArrivals_.clear();
+    networkMetrics_.rtp = {};
     frameHasIdr_ = false;
 }
 
@@ -290,6 +301,17 @@ void WebRTCClient::DispatchAssembledFrame() {
 
     const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
     const bool startsGeneration = waitingForIdr || sizeChanged;
+    auto& rtp = networkMetrics_.rtp;
+    if (!std::is_sorted(frameArrivals_.begin(), frameArrivals_.end())) {
+        std::sort(frameArrivals_.begin(), frameArrivals_.end());
+    }
+    rtp.firstPacket = frameArrivals_.front();
+    rtp.lastPacket = frameArrivals_.back();
+    rtp.packetCount = frameArrivals_.size();
+    for (size_t i = 1; i < frameArrivals_.size(); ++i) {
+        const auto gap = frameArrivals_[i] - frameArrivals_[i - 1];
+        rtp.maxPacketGapMs = (std::max)(rtp.maxPacketGapMs, std::chrono::duration<double, std::milli>(gap).count());
+    }
     const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
     if (result != VideoSubmission::Queued) {
         BeginVideoRecovery(std::chrono::steady_clock::now());
@@ -311,7 +333,9 @@ void WebRTCClient::DispatchAssembledFrame() {
     ClearVideoAssembly();
 }
 
-void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
+void WebRTCClient::ProcessOrderedPacket(const BufferedPacket& packet) {
+    const auto* data = packet.bytes.data();
+    const auto size = packet.bytes.size();
     const bool marker = (data[1] & 0x80) != 0;
     const uint32_t rtpTimestamp = (static_cast<uint32_t>(data[4]) << 24) |
                                   (static_cast<uint32_t>(data[5]) << 16) |
@@ -339,6 +363,12 @@ void WebRTCClient::ProcessOrderedPacket(const uint8_t* data, size_t size) {
         return;
     }
     ++framePacketCount_;
+    frameArrivals_.push_back(packet.receivedAt);
+    if (packet.arrivedAhead) {
+        const auto wait = std::chrono::steady_clock::now() - packet.receivedAt;
+        auto& maxWait = networkMetrics_.rtp.reorderWaitMs;
+        maxWait = (std::max)(maxWait, std::chrono::duration<double, std::milli>(wait).count());
+    }
 
     if (nalType == Hevc::FU) {
         if (payloadSize < 4) {
@@ -571,7 +601,9 @@ void WebRTCClient::SendNack(uint16_t firstSeq, uint16_t count) {
     msg.firstSeq = firstSeq;
     msg.count = (std::min)(count, ProtocolLimits::NACK_PACKETS);
     const auto bytes = WriteProtocolMessage(msg);
-    TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK");
+    if (TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send NACK") != RtcSendResult::Failed) {
+        ++networkMetrics_.nackTotal;
+    }
 }
 
 void WebRTCClient::RecordVideoProgress(bool startsGeneration) {

@@ -16,10 +16,21 @@
 
 class WebRTCClient {
 public:
+    struct RtpFrameMetrics {
+        std::chrono::steady_clock::time_point firstPacket{};
+        std::chrono::steady_clock::time_point lastPacket{};
+        double maxPacketGapMs{0};
+        double reorderWaitMs{0};
+        size_t packetCount{0};
+    };
+
     struct NetworkMetrics {
         float bitrateMbps{0.0f};
         float lossRatePct{0.0f};
         uint64_t lostPacketsTotal{0};
+        uint64_t nackTotal{0};
+        uint64_t reorderedTotal{0};
+        RtpFrameMetrics rtp{};
     };
 
     enum class VideoSubmission { Queued, QueueFull, Rejected };
@@ -63,9 +74,15 @@ private:
     enum class VideoInputState { Initializing, WaitingForIDR, Decoding, Stopped };
     enum class AssemblyState { Empty, Collecting, DiscardUntilMarker, RejectedTimestamp };
 
+    struct BufferedPacket {
+        std::vector<uint8_t> bytes;
+        std::chrono::steady_clock::time_point receivedAt{};
+        bool arrivedAhead{false};
+    };
+
     void OnRtpPacketReceived(const uint8_t* data, size_t size);
     void DrainReorderBuffer();
-    void ProcessOrderedPacket(const uint8_t* data, size_t size);
+    void ProcessOrderedPacket(const BufferedPacket& packet);
     void RejectCurrentVideoFrame();
     void ClearVideoAssembly() noexcept;
     void DispatchAssembledFrame();
@@ -109,7 +126,8 @@ private:
     ClientConfigMessage pendingConfig_{};
     bool hasPendingConfig_{false};
 
-    std::map<uint16_t, std::vector<uint8_t>, SequenceComparator> reorderBuffer_;
+    std::map<uint16_t, BufferedPacket, SequenceComparator> reorderBuffer_;
+    std::vector<std::chrono::steady_clock::time_point> frameArrivals_;
     uint16_t nextExpectedSeq_{0};
     bool hasExpectedSeq_{false};
 

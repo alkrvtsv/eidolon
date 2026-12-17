@@ -27,6 +27,14 @@ public:
 
     void SetBitrate(uint32_t bitrateBps) override;
 
+    struct FrameTimings {
+        double gpuWaitMs{0};
+        double encodePictureMs{0};
+        double lockBitstreamMs{0};
+    };
+
+    FrameTimings GetFrameTimings() const noexcept { return frameTimings_; }
+
     void SetEncodedFrameCallback(std::function<void(const uint8_t*, size_t)> callback) override {
         encodedCallback_ = std::move(callback);
     }
@@ -72,6 +80,7 @@ private:
     NV_ENC_INITIALIZE_PARAMS initParams_{};
     NV_ENC_CONFIG encodeConfig_{};
     uint64_t frameIndex_{0};
+    FrameTimings frameTimings_{};
 
     std::array<ResourceSlot, kSlotCount> slots_{};
     int currentSlot_{0};

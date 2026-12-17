@@ -380,6 +380,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
         bool sawVideoNal = false;
         bool recoveryPoint = false;
         bool allPacketsSent = true;
+        size_t packetCount = 0;
         for (size_t nalIdx = 0; nalIdx < nals.size(); ++nalIdx) {
             const auto& nal = nals[nalIdx];
             if (nal.payloadSize < 2) return {};
@@ -399,6 +400,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
             if (nalSize <= ProtocolLimits::RTP_PAYLOAD_BYTES) {
                 bool marker = isLastNal;
                 allPacketsSent = SendRtpPacket(nalData, nalSize, marker, rtpTimestamp) && allPacketsSent;
+                ++packetCount;
             } else {
                 uint8_t nalHeader0 = nalData[0];
                 uint8_t nalHeader1 = nalData[1];
@@ -423,6 +425,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
 
                     bool marker = isLastNal && isEnd;
                     allPacketsSent = SendRtpPacket(fuPacket.data(), fuPacket.size(), marker, rtpTimestamp) && allPacketsSent;
+                    ++packetCount;
 
                     payloadData += chunkPayloadSize;
                     payloadRemaining -= chunkPayloadSize;
@@ -431,7 +434,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
             }
         }
 
-        return {allPacketsSent, allPacketsSent && recoveryPoint};
+        return {allPacketsSent, allPacketsSent && recoveryPoint, rtpTimestamp, packetCount};
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Host WARNING] SendVideoFrame: " << e.what() << std::endl;
         return {};

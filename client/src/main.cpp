@@ -28,11 +28,22 @@ struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     std::chrono::steady_clock::time_point queuedAt{};
     uint64_t captureTimestampUs{0};
+    uint64_t assemblyIndex{0};
     uint64_t generation{0};
     bool startsGeneration{false};
     float frameIntervalMs{0.0f};
     float frameJitterMs{0.0f};
     WebRTCClient::NetworkMetrics networkMetrics;
+};
+
+struct FrameTiming {
+    std::chrono::steady_clock::time_point arrival{};
+    uint64_t generation{0};
+    uint64_t assemblyIndex{0};
+    uint32_t rtpTimestamp{0};
+    WebRTCClient::RtpFrameMetrics rtp{};
+    uint64_t nackTotal{0};
+    uint64_t reorderedTotal{0};
 };
 
 enum class VideoDecodeState { WaitingForIDR, Resetting, Decoding };
@@ -252,6 +263,16 @@ int main(int argc, char* argv[]) try {
     bool presentedThisDecode = false;
     bool presentationSlotReady = false;
     std::chrono::steady_clock::time_point presentationDeadline{};
+    std::chrono::steady_clock::time_point queuedAt{};
+    std::chrono::steady_clock::time_point lastLoggedPresent{};
+    FrameTiming activeTiming{};
+    FrameTiming lastLoggedTiming{};
+    double queueAgeMs = 0.0;
+    uint64_t depthSkips = 0;
+    uint64_t expiredBeforeDecode = 0;
+    uint64_t expiredBeforePresent = 0;
+    uint64_t waitTimeouts = 0;
+    uint64_t decoderResets = 0;
     uint32_t presentedFrames = 0;
 
     std::chrono::high_resolution_clock::time_point decodeStartTime;
@@ -261,7 +282,10 @@ int main(int argc, char* argv[]) try {
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
-        if (!presentDecodedFrames) return;
+        if (!presentDecodedFrames) {
+            ++depthSkips;
+            return;
+        }
         auto decodeEndTime = std::chrono::high_resolution_clock::now();
         metrics.decodeTimeMs = std::chrono::duration<float, std::milli>(decodeEndTime - decodeStartTime).count();
 
@@ -269,7 +293,10 @@ int main(int argc, char* argv[]) try {
         metrics.hostHeight = frame.height;
 
         const auto beforeWait = std::chrono::steady_clock::now();
-        if (beforeWait >= presentationDeadline) return;
+        if (beforeWait >= presentationDeadline) {
+            ++expiredBeforePresent;
+            return;
+        }
         metrics.waitLatencyMs = 0.0f;
         if (!presentationSlotReady) {
             const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -280,12 +307,18 @@ int main(int argc, char* argv[]) try {
                 renderFailed.store(true, std::memory_order_relaxed);
                 return;
             }
-            if (waitStatus != S_OK) return;
+            if (waitStatus != S_OK) {
+                if (waitStatus == S_FALSE) ++waitTimeouts;
+                return;
+            }
             presentationSlotReady = true;
             const auto afterWait = std::chrono::steady_clock::now();
             metrics.waitLatencyMs = std::chrono::duration<float, std::milli>(afterWait - beforeWait).count();
-            if (afterWait >= presentationDeadline ||
-                activeDecodeGeneration != recoveryGeneration.load(std::memory_order_acquire)) return;
+            if (afterWait >= presentationDeadline) {
+                ++expiredBeforePresent;
+                return;
+            }
+            if (activeDecodeGeneration != recoveryGeneration.load(std::memory_order_acquire)) return;
         }
 
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -302,12 +335,31 @@ int main(int argc, char* argv[]) try {
         presentedThisDecode = true;
         ++presentedFrames;
         clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
+        const auto presentedAt = std::chrono::steady_clock::now();
         lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
+            presentedAt.time_since_epoch()).count()), std::memory_order_relaxed);
 
         if (isLogging.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(logMutex);
             if (logFile.is_open()) {
+                const double intervalMs = loggedFrameIndex == 0 ? 0.0 :
+                    std::chrono::duration<double, std::milli>(presentedAt - lastLoggedPresent).count();
+                const uint32_t ticks = activeTiming.rtpTimestamp - lastLoggedTiming.rtpTimestamp;
+                const bool comparable = loggedFrameIndex != 0 &&
+                    activeTiming.generation == lastLoggedTiming.generation &&
+                    activeTiming.assemblyIndex > lastLoggedTiming.assemblyIndex &&
+                    ticks != 0 && ticks < 0x80000000u;
+                const double hostIntervalMs = comparable ? ticks / 90.0 : 0.0;
+                const double arrivalIntervalMs = comparable ?
+                    std::chrono::duration<double, std::milli>(activeTiming.arrival - lastLoggedTiming.arrival).count() : 0.0;
+                using Milliseconds = std::chrono::duration<double, std::milli>;
+                const auto& rtp = activeTiming.rtp;
+                const double firstPacketIntervalMs = comparable ?
+                    Milliseconds(rtp.firstPacket - lastLoggedTiming.rtp.firstPacket).count() : 0.0;
+                const double lastPacketIntervalMs = comparable ?
+                    Milliseconds(rtp.lastPacket - lastLoggedTiming.rtp.lastPacket).count() : 0.0;
+                lastLoggedTiming = activeTiming;
+                lastLoggedPresent = presentedAt;
                 loggedFrameIndex++;
                 logFile << loggedFrameIndex << ","
                         << metrics.fps << ","
@@ -322,7 +374,30 @@ int main(int argc, char* argv[]) try {
                         << metrics.bltTimeMs << ","
                         << metrics.presentTimeMs << ","
                         << metrics.renderTimeMs << ","
-                        << metrics.videoQueueSize << "\n";
+                        << metrics.videoQueueSize << ","
+                        << intervalMs << ","
+                        << queueAgeMs << ","
+                        << std::chrono::duration<double, std::milli>(presentedAt - queuedAt).count() << ","
+                        << depthSkips << ","
+                        << expiredBeforeDecode << ","
+                        << expiredBeforePresent << ","
+                        << waitTimeouts << ","
+                        << clientQueuePushFails.load(std::memory_order_relaxed) << ","
+                        << decoderResets << ","
+                        << activeDecodeGeneration << ","
+                        << hostIntervalMs << ","
+                        << arrivalIntervalMs << ","
+                        << arrivalIntervalMs - hostIntervalMs << ","
+                        << activeTiming.rtpTimestamp << ","
+                        << activeTiming.assemblyIndex << ","
+                        << firstPacketIntervalMs << ","
+                        << lastPacketIntervalMs << ","
+                        << Milliseconds(rtp.lastPacket - rtp.firstPacket).count() << ","
+                        << rtp.maxPacketGapMs << ","
+                        << rtp.reorderWaitMs << ","
+                        << rtp.packetCount << ","
+                        << activeTiming.nackTotal << ","
+                        << activeTiming.reorderedTotal << "\n";
             }
         }
     });
@@ -396,6 +471,7 @@ int main(int argc, char* argv[]) try {
                     renderFailed.store(true, std::memory_order_relaxed);
                     return false;
                 }
+                ++decoderResets;
                 decoderGeneration = requested;
                 decoderState = VideoDecodeState::WaitingForIDR;
                 consecutivePresentSkips = 0;
@@ -477,12 +553,16 @@ int main(int argc, char* argv[]) try {
             if (pkt.generation != recoveryGeneration.load(std::memory_order_acquire)) {
                 continue;
             }
-            presentationDeadline = pkt.queuedAt + VIDEO_QUEUE_AGE_LIMIT;
-            if (std::chrono::steady_clock::now() >= presentationDeadline) {
+            queuedAt = pkt.queuedAt;
+            presentationDeadline = queuedAt + VIDEO_QUEUE_AGE_LIMIT;
+            const auto dequeuedAt = std::chrono::steady_clock::now();
+            if (dequeuedAt >= presentationDeadline) {
+                ++expiredBeforeDecode;
                 abandonedVideoGeneration.store(decoderGeneration, std::memory_order_release);
                 continue;
             }
             const auto queuedDepth = videoQueue.Size();
+            queueAgeMs = std::chrono::duration<double, std::milli>(dequeuedAt - queuedAt).count();
             presentDecodedFrames = queuedDepth < VIDEO_QUEUE_CATCH_UP_DEPTH ||
                                    consecutivePresentSkips >= MAX_CONSECUTIVE_PRESENT_SKIPS;
             presentedThisDecode = false;
@@ -495,6 +575,9 @@ int main(int argc, char* argv[]) try {
             metrics.lossRatePct = pkt.networkMetrics.lossRatePct;
             metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
 
+            activeTiming = {pkt.queuedAt, pkt.generation, pkt.assemblyIndex,
+                            static_cast<uint32_t>((pkt.captureTimestampUs * 9 + 99) / 100),
+                            pkt.networkMetrics.rtp, pkt.networkMetrics.nackTotal, pkt.networkMetrics.reorderedTotal};
             decodeStartTime = std::chrono::high_resolution_clock::now();
             activeDecodeGeneration = pkt.generation;
             const auto decodeStatus = decoder.Decode(pkt.data, true);
@@ -563,7 +646,7 @@ int main(int argc, char* argv[]) try {
             return VideoSubmission::Rejected;
         }
         auto now = std::chrono::steady_clock::now();
-        clientAssembledFrames.fetch_add(1, std::memory_order_relaxed);
+        const auto assemblyIndex = clientAssembledFrames.fetch_add(1, std::memory_order_relaxed) + 1;
         lastNetFrameReceiveMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             now.time_since_epoch()).count()), std::memory_order_relaxed);
 
@@ -588,6 +671,7 @@ int main(int argc, char* argv[]) try {
         pkt.data.assign(data.begin(), data.end());
         pkt.data.resize(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
         pkt.captureTimestampUs = timestampUs;
+        pkt.assemblyIndex = assemblyIndex;
         if (videoQueue.Push(std::move(pkt))) {
             signalVideo();
             return VideoSubmission::Queued;
@@ -672,7 +756,12 @@ int main(int argc, char* argv[]) try {
                         std::lock_guard<std::mutex> lock(logMutex);
                         logFile.open("perf_log.csv", std::ios::out | std::ios::trunc);
                         if (logFile.is_open()) {
-                            logFile << "frame_index,fps,bitrate_mbps,frame_kb,loss_pct,lost_total,interval_ms,jitter_ms,wait_ms,decode_ms,blt_ms,present_ms,render_ms,queue_size\n";
+                            logFile << "frame_index,fps,bitrate_mbps,frame_kb,loss_pct,lost_total,interval_ms,jitter_ms,wait_ms,decode_ms,blt_ms,present_ms,render_ms,queue_size,"
+                                       "present_interval_ms,queue_age_ms,age_at_present_ms,depth_skips_total,expired_before_decode_total,"
+                                       "expired_before_present_total,wait_timeouts_total,queue_rejects_total,decoder_resets_total,generation,"
+                                       "host_interval_ms,arrival_interval_ms,delivery_delta_ms,rtp_timestamp,assembly_index,"
+                                       "first_packet_interval_ms,last_packet_interval_ms,assembly_span_ms,max_packet_gap_ms,"
+                                       "reorder_wait_ms,rtp_packet_count,nack_total,reordered_total\n";
                             loggedFrameIndex = 0;
                             isLogging.store(true);
                             std::cout << "[Client] Started CSV logging to perf_log.csv" << std::endl;

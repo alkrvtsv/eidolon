@@ -421,7 +421,11 @@ EncodeResult NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
     }
     DrainPendingCommands();
 
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    const auto waitStart = Clock::now();
     const HRESULT fenceStatus = WaitForGpuCompletion();
+    frameTimings_.gpuWaitMs = Milliseconds(Clock::now() - waitStart).count();
     if (fenceStatus == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
         failed_ = true;
         return {EncodeStatus::Stopped};
@@ -467,7 +471,9 @@ EncodeResult NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
     }
 
+    const auto encodeStart = Clock::now();
     const auto status = nvApi_->nvEncEncodePicture(encoder_, &picParams);
+    frameTimings_.encodePictureMs = Milliseconds(Clock::now() - encodeStart).count();
     if (status == NV_ENC_SUCCESS || status == NV_ENC_ERR_NEED_MORE_INPUT) {
         ++frameIndex_;
         slot.outputPending = true;
@@ -483,11 +489,13 @@ EncodeResult NVENCEncoder::EncodeSlot(int slotIndex, bool forceIDR) {
     }
 
     NV_ENC_LOCK_BITSTREAM lockBitstream = {};
+    const auto lockStart = Clock::now();
     if (!LockOutput(slot, lockBitstream)) {
         failed_ = true;
         return {EncodeStatus::Fatal};
     }
 
+    frameTimings_.lockBitstreamMs = Milliseconds(Clock::now() - lockStart).count();
     const bool hasOutput = lockBitstream.bitstreamBufferPtr && lockBitstream.bitstreamSizeInBytes > 0;
     const bool isIdr = lockBitstream.pictureType == NV_ENC_PIC_TYPE_IDR;
     try {
