@@ -8,7 +8,7 @@ from websockets.exceptions import ConnectionClosed
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 PROTOCOL_VERSION = 1
-STREAM_PROFILE = "hevc-opus-input-v1"
+STREAM_PROFILE = "hevc-opus-input-v2"
 
 
 def uses_supported_version(message):

@@ -25,6 +25,34 @@ enum class MessageType : uint8_t {
     NackRequest = 11
 };
 
+namespace InputProtocol {
+
+inline constexpr char MOTION_CHANNEL[] = "input-motion-v2";
+inline constexpr char STATE_CHANNEL[] = "input-state-v2";
+
+enum class Stream { Motion, State };
+
+constexpr std::optional<Stream> StreamFor(MessageType type) noexcept {
+    switch (type) {
+    case MessageType::InputMouseRelative:
+    case MessageType::InputMouseAbsolute:
+        return Stream::Motion;
+    case MessageType::InputMouseButton:
+    case MessageType::InputMouseWheel:
+    case MessageType::InputKeyboard:
+        return Stream::State;
+    default:
+        return std::nullopt;
+    }
+}
+
+constexpr bool IsNewerSequence(uint32_t sequence, uint32_t previous) noexcept {
+    const uint32_t distance = sequence - previous;
+    return distance != 0 && distance < (uint32_t{1} << 31);
+}
+
+}
+
 struct MouseRelativeMessage {
     MessageType type{MessageType::InputMouseRelative};
     int32_t deltaX{0};
@@ -37,8 +65,9 @@ struct MouseAbsoluteMessage {
     MessageType type{MessageType::InputMouseAbsolute};
     uint16_t x{0};
     uint16_t y{0};
+    uint32_t sequence{0};
     static constexpr auto WIRE_FIELDS = std::tuple(&MouseAbsoluteMessage::type, &MouseAbsoluteMessage::x,
-                                                   &MouseAbsoluteMessage::y);
+                                                   &MouseAbsoluteMessage::y, &MouseAbsoluteMessage::sequence);
 };
 
 struct MouseButtonMessage {

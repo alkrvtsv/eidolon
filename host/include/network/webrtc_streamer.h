@@ -64,6 +64,7 @@ private:
     void SetPeerConnected(bool connected);
     void HandleSignalingMessage(const std::string& msg);
     void SetupDataChannels(const std::shared_ptr<SessionGate>& session);
+    void HandleInputMessage(InputProtocol::Stream stream, std::span<const uint8_t> bytes);
     void HandleControlMessage(std::span<const uint8_t> bytes);
     bool SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp);
     void OnNetworkFeedback(const NetworkFeedbackMessage& fb);
@@ -80,7 +81,8 @@ private:
     std::shared_ptr<rtc::PeerConnection> pc_;
     std::shared_ptr<rtc::Track> videoTrack_;
     
-    std::shared_ptr<rtc::DataChannel> inputChannel_;
+    std::shared_ptr<rtc::DataChannel> inputMotionChannel_;
+    std::shared_ptr<rtc::DataChannel> inputStateChannel_;
     std::shared_ptr<rtc::DataChannel> audioChannel_;
     std::shared_ptr<rtc::DataChannel> cursorChannel_;
     std::shared_ptr<rtc::DataChannel> controlChannel_;
@@ -91,6 +93,8 @@ private:
     std::vector<uint8_t> rtpPacketBuffer_;
     std::atomic<bool> peerConnected_{false};
     std::mutex inputMutex_;
+    bool inputStateClosed_{false};
+    std::optional<uint32_t> lastAbsoluteInputSequence_;
     bool hasRemoteDescription_{false};
     bool signalingClosed_{false};
     std::string signalingSessionId_;

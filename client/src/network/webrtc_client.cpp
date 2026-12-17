@@ -67,8 +67,10 @@ void WebRTCClient::RecreatePeerConnection() {
         std::string label = dc->label();
         std::cout << "[WebRTC Client] Inbound DataChannel: " << label << std::endl;
 
-        if (label == "input" && !inputChannel_.load()) {
-            inputChannel_.store(dc);
+        if (label == InputProtocol::MOTION_CHANNEL && !inputMotionChannel_.load()) {
+            inputMotionChannel_.store(dc);
+        } else if (label == InputProtocol::STATE_CHANNEL && !inputStateChannel_.load()) {
+            inputStateChannel_.store(dc);
         } else if (label == "audio" && !audioChannel_) {
             audioChannel_ = dc;
             audioChannel_->onMessage(SessionGate::Guard(session, [this](std::variant<rtc::binary, std::string> data) {
@@ -476,7 +478,8 @@ void WebRTCClient::CloseSession() noexcept {
     lastFeedbackTime_ = std::chrono::steady_clock::now();
 
     CloseSessionTransport(std::move(videoTrack_));
-    CloseSessionTransport(inputChannel_.exchange(nullptr));
+    CloseSessionTransport(inputMotionChannel_.exchange(nullptr));
+    CloseSessionTransport(inputStateChannel_.exchange(nullptr));
     CloseSessionTransport(std::move(audioChannel_));
     CloseSessionTransport(std::move(cursorChannel_));
     CloseSessionTransport(controlChannel_.exchange(nullptr));
@@ -564,17 +567,22 @@ void WebRTCClient::HandleSignalingMessage(const std::string& msg) {
 void WebRTCClient::SendInputData(const uint8_t* data, size_t size) {
     SessionGate::Operation operation(session_.load());
     if (!operation || !data || size == 0) return;
-    if (auto input = inputChannel_.load(); input && input->isOpen()) {
-        try {
-            rtc::binary payload(
-                reinterpret_cast<const std::byte*>(data),
-                reinterpret_cast<const std::byte*>(data + size)
-            );
-            TrySendRtc(*input, std::move(payload), "Send input");
-        } catch (const std::exception& error) {
-            ReportRtcSendFailure("Allocate input message", error);
-        }
+    const auto stream = InputProtocol::StreamFor(static_cast<MessageType>(data[0]));
+    if (!stream) return;
+    const bool state = *stream == InputProtocol::Stream::State;
+    const auto input = state ? inputStateChannel_.load() : inputMotionChannel_.load();
+    if (!input || !input->isOpen()) return;
+
+    try {
+        rtc::binary payload(
+            reinterpret_cast<const std::byte*>(data),
+            reinterpret_cast<const std::byte*>(data + size)
+        );
+        if (TrySendRtc(*input, std::move(payload), "Send input") != RtcSendResult::Failed) return;
+    } catch (const std::exception& error) {
+        ReportRtcSendFailure("Allocate input message", error);
     }
+    if (state) CloseSessionTransport(input);
 }
 
 void WebRTCClient::SendClientConfig(const ClientConfigMessage& config) {

@@ -11,7 +11,7 @@
 #include <vector>
 
 inline constexpr int SIGNALING_PROTOCOL_VERSION = 1;
-inline constexpr std::string_view STREAM_PROFILE = "hevc-opus-input-v1";
+inline constexpr std::string_view STREAM_PROFILE = "hevc-opus-input-v2";
 
 inline nlohmann::json MakeSignalingRegistration(std::string_view role) {
     return {{"type", "register"}, {"role", role}, {"version", SIGNALING_PROTOCOL_VERSION}, {"profile", STREAM_PROFILE}};

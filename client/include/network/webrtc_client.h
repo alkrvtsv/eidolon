@@ -110,7 +110,8 @@ private:
     std::shared_ptr<rtc::PeerConnection> pc_;
     std::shared_ptr<rtc::Track> videoTrack_;
 
-    std::atomic<std::shared_ptr<rtc::DataChannel>> inputChannel_;
+    std::atomic<std::shared_ptr<rtc::DataChannel>> inputMotionChannel_;
+    std::atomic<std::shared_ptr<rtc::DataChannel>> inputStateChannel_;
     std::shared_ptr<rtc::DataChannel> audioChannel_;
     std::shared_ptr<rtc::DataChannel> cursorChannel_;
     std::atomic<std::shared_ptr<rtc::DataChannel>> controlChannel_;

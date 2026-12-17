@@ -316,6 +316,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
                 msg.type = MessageType::InputMouseAbsolute;
                 msg.x = static_cast<uint16_t>((static_cast<uint64_t>(clampedX) * 65535) / windowWidth_);
                 msg.y = static_cast<uint16_t>((static_cast<uint64_t>(clampedY) * 65535) / windowHeight_);
+                msg.sequence = absoluteSequence_++;
                 SendInput(msg);
             } else {
                 if (event.motion.xrel != 0 || event.motion.yrel != 0) {

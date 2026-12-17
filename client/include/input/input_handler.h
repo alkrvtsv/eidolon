@@ -50,6 +50,7 @@ private:
     SDL_Window* window_{nullptr};
     uint32_t windowWidth_{1920};
     uint32_t windowHeight_{1080};
+    uint32_t absoluteSequence_{0};
 
     bool mouseCaptured_{false};
     bool hostCursorVisible_{true};

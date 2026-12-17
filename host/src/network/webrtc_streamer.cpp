@@ -114,16 +114,26 @@ void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
 }
 
 void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& session) {
-    rtc::DataChannelInit inputInit;
-    inputInit.reliability.unordered = true;
-    inputInit.reliability.maxRetransmits = 0;
-    inputChannel_ = pc_->createDataChannel("input", inputInit);
+    rtc::DataChannelInit motionInit;
+    motionInit.reliability.unordered = true;
+    motionInit.reliability.maxRetransmits = 0;
+    inputMotionChannel_ = pc_->createDataChannel(InputProtocol::MOTION_CHANNEL, motionInit);
+    inputStateChannel_ = pc_->createDataChannel(InputProtocol::STATE_CHANNEL);
 
-    inputChannel_->onMessage(SessionGate::Guard(session, [this](std::variant<rtc::binary, std::string> data) {
+    const auto receiveInput = [this, &session](InputProtocol::Stream stream) {
+        return SessionGate::Guard(session, [this, stream](std::variant<rtc::binary, std::string> data) {
+            if (const auto* bin = std::get_if<rtc::binary>(&data)) {
+                HandleInputMessage(stream, {reinterpret_cast<const uint8_t*>(bin->data()), bin->size()});
+            }
+        });
+    };
+    inputMotionChannel_->onMessage(receiveInput(InputProtocol::Stream::Motion));
+    inputStateChannel_->onMessage(receiveInput(InputProtocol::Stream::State));
+    inputStateChannel_->onClosed(SessionGate::Guard(session, [this] {
         std::lock_guard lock(inputMutex_);
-        if (peerConnected_ && std::holds_alternative<rtc::binary>(data) && inputCallback_) {
-            const auto& bin = std::get<rtc::binary>(data);
-            inputCallback_(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
+        inputStateClosed_ = true;
+        if (peerConnected_ && inputResetCallback_) {
+            inputResetCallback_();
         }
     }));
 
@@ -149,6 +159,22 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
             dispatchControl(std::move(*bin));
         }
     });
+}
+
+void WebRTCStreamer::HandleInputMessage(InputProtocol::Stream stream, std::span<const uint8_t> bytes) {
+    if (bytes.empty()) return;
+    const auto type = static_cast<MessageType>(bytes.front());
+    if (InputProtocol::StreamFor(type) != stream) return;
+
+    std::lock_guard lock(inputMutex_);
+    if (!peerConnected_ || inputStateClosed_ || !inputCallback_) return;
+    if (type == MessageType::InputMouseAbsolute) {
+        const auto message = ReadProtocolMessage<MouseAbsoluteMessage>(bytes);
+        if (!message || (lastAbsoluteInputSequence_ &&
+                         !InputProtocol::IsNewerSequence(message->sequence, *lastAbsoluteInputSequence_))) return;
+        lastAbsoluteInputSequence_ = message->sequence;
+    }
+    inputCallback_(bytes.data(), bytes.size());
 }
 
 void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
@@ -198,13 +224,16 @@ void WebRTCStreamer::CloseSession() noexcept {
     if (auto session = session_.exchange(nullptr)) {
         session->Retire();
     }
+    inputStateClosed_ = false;
+    lastAbsoluteInputSequence_.reset();
     hasRemoteDescription_ = false;
     signalingSessionId_.clear();
     pendingCandidates_.clear();
     retransmitBuffer_.clear();
 
     CloseSessionTransport(std::move(videoTrack_));
-    CloseSessionTransport(std::move(inputChannel_));
+    CloseSessionTransport(std::move(inputMotionChannel_));
+    CloseSessionTransport(std::move(inputStateChannel_));
     CloseSessionTransport(std::move(audioChannel_));
     CloseSessionTransport(std::move(cursorChannel_));
     CloseSessionTransport(std::move(controlChannel_));
