@@ -144,13 +144,14 @@ private:
     std::chrono::steady_clock::time_point gapDetectedTime_{};
     static constexpr int64_t kReorderTimeoutMs = 8;
     static constexpr auto IDR_MIN_INTERVAL = std::chrono::milliseconds(150);
-    static constexpr auto IDR_RETRY_INTERVAL = std::chrono::milliseconds(500);
+    static constexpr auto IDR_MAX_RETRY_INTERVAL = std::chrono::milliseconds(500);
     static constexpr auto VIDEO_WATCHDOG_INTERVAL = std::chrono::milliseconds(500);
 
     struct IdrRequestState {
         std::chrono::steady_clock::time_point lastFrame{};
         std::chrono::steady_clock::time_point lastAttempt{};
         std::chrono::steady_clock::time_point retryAt{};
+        std::chrono::milliseconds retryInterval{IDR_MIN_INTERVAL};
         bool waiting{true};
         bool urgent{true};
     };

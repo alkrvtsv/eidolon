@@ -640,6 +640,7 @@ void WebRTCClient::OnIdrDeadline() {
             sessionExecutor_.ScheduleEarlier(deadline);
             return;
         }
+        if (idrRequest_.urgent) idrRequest_.retryInterval = IDR_MIN_INTERVAL;
         idrRequest_.urgent = false;
         idrRequest_.lastAttempt = now;
     }
@@ -654,7 +655,17 @@ void WebRTCClient::OnIdrDeadline() {
     }
 
     std::lock_guard lock(idrRequestMutex_);
-    idrRequest_.retryAt = now + (queued ? IDR_RETRY_INTERVAL : IDR_MIN_INTERVAL);
-    sessionExecutor_.ScheduleEarlier(idrRequest_.waiting ? idrRequest_.retryAt :
-                                     idrRequest_.lastFrame + VIDEO_WATCHDOG_INTERVAL);
+    if (!idrRequest_.waiting) {
+        sessionExecutor_.ScheduleEarlier(idrRequest_.lastFrame + VIDEO_WATCHDOG_INTERVAL);
+        return;
+    }
+    if (idrRequest_.urgent) {
+        sessionExecutor_.ScheduleEarlier(idrRequest_.lastAttempt + IDR_MIN_INTERVAL);
+        return;
+    }
+    idrRequest_.retryAt = now + (queued ? idrRequest_.retryInterval : IDR_MIN_INTERVAL);
+    if (queued) {
+        idrRequest_.retryInterval = (std::min)(idrRequest_.retryInterval * 2, IDR_MAX_RETRY_INTERVAL);
+    }
+    sessionExecutor_.ScheduleEarlier(idrRequest_.retryAt);
 }
