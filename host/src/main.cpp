@@ -2,6 +2,7 @@
 #include "mmcss.h"
 #include "spsc_queue.h"
 #include "capture/dxgi_capturer.h"
+#include "capture/desktop_frame.h"
 #include "color_converter/d3d11_video_processor.h"
 #include "encoder/nvenc_encoder.h"
 #include "audio/wasapi_opus_capturer.h"
@@ -428,7 +429,10 @@ int main(int argc, char* argv[]) {
             return true;
         };
 
+        using Frame = DesktopFrame<ComPtr<ID3D11Texture2D>>;
+        Frame desktop;
         auto recoverDesktop = [&] {
+            desktop = {};
             std::cout << "[Host WARNING] Reinitializing desktop capture\n";
             HRESULT lastFailure = S_OK;
             while (!stopRequested.load(std::memory_order_relaxed)) {
@@ -490,6 +494,10 @@ int main(int argc, char* argv[]) {
                         return -1;
                     }
                     hasInitialFrame = result.status == EncodeStatus::FrameReady;
+                    if (hasInitialFrame) {
+                        desktop.Update(nextSlotTex, 0.0);
+                        desktop.Encoded();
+                    }
                     continue;
                 }
             }
@@ -517,7 +525,6 @@ int main(int argc, char* argv[]) {
         audioCapturer.Start();
         std::cout << "[Host] IDR-only video pipeline ready and running..." << std::endl;
 
-        constexpr auto kKeepAliveInterval = std::chrono::milliseconds(100);
         auto lastEncodeTime = std::chrono::steady_clock::now();
         auto lastAnomalyReportTime = std::chrono::steady_clock::now();
 
@@ -547,9 +554,12 @@ int main(int argc, char* argv[]) {
                 std::cout << "[Host] IDR-only video pipeline: " << rates.fps << " FPS, "
                           << (rates.bitrateBps / 1'000'000) << " Mbps" << std::endl;
 
-                if (!restartVideoPipeline()) {
-                    return -1;
-                }
+                if (!restartVideoPipeline()) return -1;
+                // Only FPS changed: same D3D device, NV12 format and dimensions.
+                desktop.RestoreAfterRestart(encoder.GetNextInputTexture(),
+                    [&](const auto& dst, const auto& src) {
+                        capturer.GetContext()->CopyResource(dst.Get(), src.Get());
+                    });
             } else if (rates.bitrateBps != encConfig.bitRate) {
                 updateEncoderRates(rates);
                 encoder.SetBitrate(rates.bitrateBps);
@@ -567,43 +577,37 @@ int main(int argc, char* argv[]) {
 
             if (status == CaptureStatus::Success) {
                 capturedFramesCount.fetch_add(1, std::memory_order_relaxed);
-                auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
-                const bool shouldEncode = elapsedSinceLast.count() >= sessionMinIntervalUs;
-                bool converted = false;
-                double convertMs = 0.0;
-                if (shouldEncode) {
-                    auto* target = encoder.GetNextInputTexture();
-                    const auto convertStart = VideoClock::now();
-                    converted = converter.ConvertTo(capturedTexture.Get(), target);
-                    convertMs = VideoMilliseconds(VideoClock::now() - convertStart).count();
-                }
+                // A later capture overwrites the same unsubmitted slot. Never hold
+                // a DXGI duplication frame while waiting for the encoder deadline.
+                auto* target = encoder.GetNextInputTexture();
+                const auto convertStart = VideoClock::now();
+                const bool converted = target && converter.ConvertTo(capturedTexture.Get(), target);
+                const double convertMs = VideoMilliseconds(VideoClock::now() - convertStart).count();
                 capturedTexture.Reset();
                 status = capturer.ReleaseFrame();
-                if (status == CaptureStatus::Success && shouldEncode) {
+                if (status == CaptureStatus::Success) {
                     if (!converted) {
                         std::cerr << "[Host ERROR] Desktop frame conversion failed\n";
                         return -1;
                     }
-                    const auto result = encodeVideoFrame(now, false, convertMs);
-                    if (result == EncodeStatus::Stopped) return 0;
-                    if (result == EncodeStatus::Fatal) return -1;
-                    lastEncodeTime = now;
+                    desktop.Update(target, convertMs);
                 }
             }
-            if (status == CaptureStatus::AccessLost && !recoverDesktop()) {
-                return stopRequested.load(std::memory_order_relaxed) ? 0 : -1;
+            if (status == CaptureStatus::AccessLost) {
+                if (!recoverDesktop()) return stopRequested.load(std::memory_order_relaxed) ? 0 : -1;
+                continue;
             }
             if (status == CaptureStatus::Error) return -1;
-            if (status == CaptureStatus::Timeout) {
-                auto elapsedSinceLast = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEncodeTime);
-                const bool idrDue = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
-                if (elapsedSinceLast >= kKeepAliveInterval || idrDue) {
-                    const auto result = encodeVideoFrame(now, true, 0.0);
-                    if (result == EncodeStatus::Stopped) return 0;
-                    if (result == EncodeStatus::Fatal) return -1;
-                    lastEncodeTime = now;
-                }
-            }
+
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
+            const bool idrDue = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
+            const auto action = desktop.Select(elapsed, std::chrono::microseconds(sessionMinIntervalUs), idrDue);
+            if (action == Frame::Action::Wait) continue;
+            const auto result = encodeVideoFrame(now, action == Frame::Action::Repeat, desktop.ConversionMs());
+            if (result == EncodeStatus::Stopped) return 0;
+            if (result == EncodeStatus::Fatal) return -1;
+            if (result == EncodeStatus::FrameReady) desktop.Encoded();
+            lastEncodeTime = now;
         }
 
     } catch (const std::exception& e) {

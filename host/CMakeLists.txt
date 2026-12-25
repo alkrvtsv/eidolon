@@ -35,3 +35,6 @@ target_link_libraries(eidolon_host PRIVATE
     avrt.lib
     user32.lib
 )
+
+add_executable(desktop_frame_test EXCLUDE_FROM_ALL tests/desktop_frame.cpp)
+target_include_directories(desktop_frame_test PRIVATE include)
