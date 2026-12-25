@@ -25,11 +25,19 @@ public:
     void ProcessSignalingMessage(const std::string& msg);
     void OnSignalingDisconnected();
     
+    struct FeedbackSample {
+        uint32_t count{};
+        float lossPct{};
+    };
+    FeedbackSample LatestFeedback() const { return feedback_.load(std::memory_order_relaxed); }
+
     struct VideoSubmission {
         bool submitted{false};
         bool recoveryPoint{false};
         uint32_t rtpTimestamp{0};
         size_t packetCount{0};
+        uint16_t firstSequence{};
+        std::chrono::steady_clock::time_point firstSend{};
     };
 
     VideoSubmission SendVideoFrame(const uint8_t* data, size_t size, uint64_t captureTimestampUs);
@@ -66,7 +74,7 @@ private:
     void SetupDataChannels(const std::shared_ptr<SessionGate>& session);
     void HandleInputMessage(InputProtocol::Stream stream, std::span<const uint8_t> bytes);
     void HandleControlMessage(std::span<const uint8_t> bytes);
-    bool SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp);
+    bool SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp, VideoSubmission& submission);
     void OnNetworkFeedback(const NetworkFeedbackMessage& fb);
     void RetransmitPackets(const NackMessage& nack);
 
@@ -103,6 +111,7 @@ private:
     uint16_t rtpSequenceNumber_{0};
     uint32_t rtpSsrc_{0x12345678};
 
+    std::atomic<FeedbackSample> feedback_{};
     uint32_t currentBitrateBps_{20'000'000};
     uint32_t maxBitrateBps_{35'000'000};
     static constexpr uint32_t kMinBitrateBps = 8'000'000;

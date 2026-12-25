@@ -16,7 +16,7 @@ WebRTCClient::~WebRTCClient() noexcept {
 bool WebRTCClient::Initialize() {
     Shutdown();
     signalingClosed_ = false;
-    sessionExecutor_.Start([this] { CloseSession(); }, [this] { OnIdrDeadline(); });
+    sessionExecutor_.Start([this] { CloseSession(); }, [this] { OnSessionDeadline(); });
     return true;
 }
 
@@ -54,10 +54,24 @@ void WebRTCClient::RecreatePeerConnection() {
         std::cout << "[WebRTC Client] Inbound Track: " << track->description().type() << std::endl;
         videoTrack_ = std::move(track);
         BeginVideoRecovery(std::chrono::steady_clock::now());
+        havePreviousPacket_ = false;
         videoTrack_->onMessage(SessionGate::Guard(weakSession.lock(), [this](std::variant<rtc::binary, std::string> data) {
             if (std::holds_alternative<rtc::binary>(data)) {
                 const auto& bin = std::get<rtc::binary>(data);
-                OnRtpPacketReceived(reinterpret_cast<const uint8_t*>(bin.data()), bin.size());
+                if (bin.size() < ProtocolLimits::RTP_HEADER_BYTES + 2 ||
+                    bin.size() > ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES) return;
+                const auto* bytes = reinterpret_cast<const uint8_t*>(bin.data());
+                PacketTiming timing{PacketTiming::Clock::now(), static_cast<uint16_t>((bytes[2] << 8) | bytes[3])};
+                std::lock_guard receiveLock(receiveMutex_);
+                if (havePreviousPacket_) timing.IncludePrevious(previousPacket_, previousEnd_);
+                OnRtpPacketReceived(bytes, bin.size(), timing);
+                const uint32_t timestamp = (uint32_t(bytes[4]) << 24) | (uint32_t(bytes[5]) << 16) |
+                                           (uint32_t(bytes[6]) << 8) | bytes[7];
+                trace.RecordVideo(timing, timestamp, (bytes[1] & 0x80) != 0,
+                                  videoInputState_ == VideoInputState::WaitingForIDR, networkMetrics_.lostPacketsTotal);
+                previousEnd_ = PacketTiming::Clock::now();
+                previousPacket_ = timing;
+                havePreviousPacket_ = true;
             }
         }));
     }));
@@ -138,7 +152,7 @@ void WebRTCClient::RecreatePeerConnection() {
     }));
 }
 
-void WebRTCClient::CheckAndSendFeedback() {
+void WebRTCClient::CheckAndSendFeedback(PacketTiming& timing) {
     auto now = std::chrono::steady_clock::now();
     auto elapsedFeedbackMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFeedbackTime_).count();
 
@@ -164,6 +178,7 @@ void WebRTCClient::CheckAndSendFeedback() {
 
             const auto bytes = WriteProtocolMessage(msg);
             TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Send network feedback");
+            timing.feedbackMs = std::chrono::duration<double, std::milli>(PacketTiming::Clock::now() - now).count();
         }
 
         periodReceivedPackets_ = 0;
@@ -173,16 +188,10 @@ void WebRTCClient::CheckAndSendFeedback() {
     }
 }
 
-void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
-    const auto receivedAt = std::chrono::steady_clock::now();
-    if (!data || size < ProtocolLimits::RTP_HEADER_BYTES + 2 ||
-        size > ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES) return;
-
+void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size, PacketTiming& timing) {
     if (watchdogResetRequested_.load(std::memory_order_relaxed) &&
         watchdogResetRequested_.exchange(false, std::memory_order_acquire)) {
-        reorderBuffer_.clear();
-        hasExpectedSeq_ = false;
-        hasGapDetected_ = false;
+        reorderBuffer_.Reset();
         ClearVideoAssembly();
         BeginVideoRecovery(std::chrono::steady_clock::now());
     }
@@ -190,80 +199,40 @@ void WebRTCClient::OnRtpPacketReceived(const uint8_t* data, size_t size) {
     periodReceivedPackets_++;
     periodByteCount_ += size;
 
-    CheckAndSendFeedback();
+    CheckAndSendFeedback(timing);
 
-    uint16_t seq = (static_cast<uint16_t>(data[2]) << 8) | static_cast<uint16_t>(data[3]);
-
-    if (!hasExpectedSeq_) {
-        nextExpectedSeq_ = seq;
-        hasExpectedSeq_ = true;
+    if (const auto due = reorderBuffer_.Deadline(); due && timing.arrival >= *due) {
+        DrainReorderBuffer(timing.arrival);
     }
-
-    if (SequenceLessThan(seq, nextExpectedSeq_)) {
-        return;
-    }
-
-    auto [entry, inserted] = reorderBuffer_.try_emplace(seq);
-    auto& packet = entry->second;
+    BufferedPacket packet;
     packet.bytes.assign(data, data + size);
-    if (inserted) {
-        packet.receivedAt = receivedAt;
-        packet.arrivedAhead = seq != nextExpectedSeq_;
-        if (packet.arrivedAhead) ++networkMetrics_.reorderedTotal;
+    packet.timing = timing;
+    if (reorderBuffer_.Insert(timing.sequence, timing.arrival, std::move(packet))) {
+        ++networkMetrics_.reorderedTotal;
     }
-    DrainReorderBuffer();
+    DrainReorderBuffer(timing.arrival);
 }
 
-void WebRTCClient::DrainReorderBuffer() {
-    auto now = std::chrono::steady_clock::now();
-
-    while (!reorderBuffer_.empty()) {
-        auto it = reorderBuffer_.begin();
-        uint16_t seq = it->first;
-
-        if (seq == nextExpectedSeq_) {
-            ProcessOrderedPacket(it->second);
-            nextExpectedSeq_ = static_cast<uint16_t>(nextExpectedSeq_ + 1);
-            reorderBuffer_.erase(it);
-            hasGapDetected_ = false;
-        } else {
-            bool forceFlush = false;
-
-            if (reorderBuffer_.size() >= 16) {
-                forceFlush = true;
-            } else if (hasGapDetected_) {
-                auto gapElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - gapDetectedTime_).count();
-                if (gapElapsed >= kReorderTimeoutMs) {
-                    forceFlush = true;
-                }
-            }
-
-            if (forceFlush) {
-                uint16_t lost = static_cast<uint16_t>(seq - nextExpectedSeq_);
-                networkMetrics_.lostPacketsTotal += lost;
-                periodLostPackets_ += lost;
-                ClearVideoAssembly();
-                assemblyState_ = AssemblyState::DiscardUntilMarker;
-                BeginVideoRecovery(now);
-                hasGapDetected_ = false;
-
-                std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets! Waiting for IDR. Expected seq: "
-                          << nextExpectedSeq_ << ", advancing to: " << seq
-                          << " (Total lost: " << networkMetrics_.lostPacketsTotal << ")" << std::endl;
-
-                ProcessOrderedPacket(it->second);
-                nextExpectedSeq_ = static_cast<uint16_t>(seq + 1);
-                reorderBuffer_.erase(it);
-            } else {
-                if (!hasGapDetected_) {
-                    hasGapDetected_ = true;
-                    gapDetectedTime_ = now;
-                    SendNack(nextExpectedSeq_, static_cast<uint16_t>(seq - nextExpectedSeq_));
-                }
-                break;
-            }
-        }
-    }
+void WebRTCClient::DrainReorderBuffer(PacketTiming::Clock::time_point now) {
+    reorderBuffer_.Drain(now,
+        [this](const BufferedPacket& packet, bool deepRecovery) {
+            if (deepRecovery) trace.GapRecovered();
+            ProcessOrderedPacket(packet);
+        },
+        [this, now](uint16_t first, uint16_t lost, bool full) {
+            trace.GapExpired(full);
+            networkMetrics_.lostPacketsTotal += lost;
+            periodLostPackets_ += lost;
+            ClearVideoAssembly();
+            assemblyState_ = AssemblyState::DiscardUntilMarker;
+            BeginVideoRecovery(now);
+            std::cerr << "[WebRTC RTP DROP] Lost " << lost << " packets starting at " << first
+                      << (full ? " (capacity)" : " (timeout)") << '\n';
+        },
+        [this](uint16_t first, uint16_t count, auto deadline) {
+            sessionExecutor_.ScheduleEarlier(deadline);
+            SendNack(first, count);
+        });
 }
 
 void WebRTCClient::ClearVideoAssembly() noexcept {
@@ -367,9 +336,11 @@ void WebRTCClient::ProcessOrderedPacket(const BufferedPacket& packet) {
         return;
     }
     ++framePacketCount_;
-    frameArrivals_.push_back(packet.receivedAt);
+    auto& first = networkMetrics_.rtp.firstArrival;
+    if (frameArrivals_.empty() || packet.timing.arrival < first.arrival) first = packet.timing;
+    frameArrivals_.push_back(packet.timing.arrival);
     if (packet.arrivedAhead) {
-        const auto wait = std::chrono::steady_clock::now() - packet.receivedAt;
+        const auto wait = std::chrono::steady_clock::now() - packet.timing.arrival;
         auto& maxWait = networkMetrics_.rtp.reorderWaitMs;
         maxWait = (std::max)(maxWait, std::chrono::duration<double, std::milli>(wait).count());
     }
@@ -462,14 +433,11 @@ void WebRTCClient::CloseSession() noexcept {
     signalingSessionId_.clear();
     pendingCandidates_.clear();
 
-    reorderBuffer_.clear();
-    hasExpectedSeq_ = false;
-    nextExpectedSeq_ = 0;
+    reorderBuffer_.Reset();
 
     ClearVideoAssembly();
     hevcRecovery_ = {};
     videoSize_.reset();
-    hasGapDetected_ = false;
     currentFrameTimestamp_ = 0;
     networkMetrics_ = {};
     periodReceivedPackets_ = 0;
@@ -626,8 +594,18 @@ void WebRTCClient::RecordVideoProgress(bool startsGeneration) {
     }
 }
 
-void WebRTCClient::OnIdrDeadline() {
+void WebRTCClient::OnSessionDeadline() {
     if (!session_.load()) return;
+    // The session executor keeps only the earliest deadline. Re-arm a pending
+    // gap even when this wake-up was for an IDR or a previously filled gap.
+    {
+        std::lock_guard receiveLock(receiveMutex_);
+        if (const auto due = reorderBuffer_.Deadline()) {
+            const auto at = PacketTiming::Clock::now();
+            if (at >= *due) DrainReorderBuffer(at);
+            else sessionExecutor_.ScheduleEarlier(*due);
+        }
+    }
 
     const auto now = std::chrono::steady_clock::now();
     bool watchdogExpired = false;
@@ -642,6 +620,7 @@ void WebRTCClient::OnIdrDeadline() {
             idrRequest_.waiting = true;
             idrRequest_.urgent = true;
             watchdogResetRequested_.store(true, std::memory_order_release);
+            trace.WatchdogExpired();
             watchdogExpired = true;
         }
 
@@ -663,6 +642,7 @@ void WebRTCClient::OnIdrDeadline() {
         msg.command = ControlCommandType::RequestIDR;
         const auto bytes = WriteProtocolMessage(msg);
         queued = TrySendRtc(*control, rtc::binary(bytes.begin(), bytes.end()), "Request IDR") != RtcSendResult::Failed;
+        if (queued) trace.RequestQueued();
     }
 
     std::lock_guard lock(idrRequestMutex_);

@@ -193,6 +193,7 @@ int FFmpegD3D11VADecoder::ReceiveFrames(bool render) {
 
         if (render && frameCallback_) {
             DecodedFrame decodedFrame;
+            decodedFrame.frameId = frame_->pts;
             decodedFrame.texture = reinterpret_cast<ID3D11Texture2D*>(frame_->data[0]);
             decodedFrame.subresourceIndex = static_cast<uint32_t>(reinterpret_cast<intptr_t>(frame_->data[1]));
             decodedFrame.width = static_cast<uint32_t>(frame_->width);
@@ -204,7 +205,7 @@ int FFmpegD3D11VADecoder::ReceiveFrames(bool render) {
     }
 }
 
-DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, bool render) {
+DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, int64_t frameId, bool render) {
     if (!codecContext_ || !parserContext_ || !packet_ || !frame_) {
         return ReportDecodeError("Decode initialization", AVERROR(EINVAL));
     }
@@ -233,6 +234,7 @@ DecodeStatus FFmpegD3D11VADecoder::Decode(std::span<const uint8_t> paddedFrame, 
         const std::unique_ptr<AVPacket, decltype(&av_packet_unref)> packetView(packet_, av_packet_unref);
         packetView->data = frameData;
         packetView->size = frameSize;
+        packetView->pts = frameId;
         int sendResult = avcodec_send_packet(codecContext_, packetView.get());
         if (sendResult == AVERROR(EAGAIN)) {
             const int receiveResult = ReceiveFrames(render);

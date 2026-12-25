@@ -33,6 +33,7 @@ public:
         double lockBitstreamMs{0};
     };
 
+    uint32_t ConfiguredBitrate() const noexcept { return currentBitrate_; }
     FrameTimings GetFrameTimings() const noexcept { return frameTimings_; }
 
     void SetEncodedFrameCallback(std::function<void(const uint8_t*, size_t)> callback) override {

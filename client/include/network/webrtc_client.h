@@ -1,6 +1,7 @@
 #pragma once
 
 #include "network/hevc_recovery.h"
+#include "network/stream_trace.h"
 #include "protocol.h"
 #include "session_execution.h"
 #include "wlan_session.h"
@@ -10,7 +11,7 @@
 #include <atomic>
 #include <string>
 #include <vector>
-#include <map>
+#include "network/rtp_reorder.h"
 #include <mutex>
 #include <utility>
 #include <chrono>
@@ -20,6 +21,7 @@ public:
     struct RtpFrameMetrics {
         std::chrono::steady_clock::time_point firstPacket{};
         std::chrono::steady_clock::time_point lastPacket{};
+        PacketTiming firstArrival{};
         double maxPacketGapMs{0};
         double reorderWaitMs{0};
         size_t packetCount{0};
@@ -38,6 +40,8 @@ public:
 
     using VideoCallback =
         std::function<VideoSubmission(std::span<const uint8_t>, uint64_t, const NetworkMetrics&, bool)>;
+
+    StreamTrace trace;
 
     WebRTCClient();
     ~WebRTCClient() noexcept;
@@ -77,35 +81,29 @@ private:
 
     struct BufferedPacket {
         std::vector<uint8_t> bytes;
-        std::chrono::steady_clock::time_point receivedAt{};
+        PacketTiming timing{};
         bool arrivedAhead{false};
     };
 
-    void OnRtpPacketReceived(const uint8_t* data, size_t size);
-    void DrainReorderBuffer();
+    PacketTiming previousPacket_{};
+    PacketTiming::Clock::time_point previousEnd_{};
+    bool havePreviousPacket_{false};
+
+    void OnRtpPacketReceived(const uint8_t* data, size_t size, PacketTiming& timing);
+    void DrainReorderBuffer(PacketTiming::Clock::time_point now);
     void ProcessOrderedPacket(const BufferedPacket& packet);
     void RejectCurrentVideoFrame();
     void ClearVideoAssembly() noexcept;
     void DispatchAssembledFrame();
     void BeginVideoRecovery(std::chrono::steady_clock::time_point now);
-    void CheckAndSendFeedback();
+    void CheckAndSendFeedback(PacketTiming& timing);
     void HandleSignalingMessage(const std::string& msg);
     void ApplyClientConfig(const ClientConfigMessage& config);
     void CloseSession() noexcept;
     void RecreatePeerConnection();
-    void OnIdrDeadline();
+    void OnSessionDeadline();
     void RecordVideoProgress(bool startsGeneration);
     void SendNack(uint16_t firstSeq, uint16_t count);
-
-    static bool SequenceLessThan(uint16_t s1, uint16_t s2) noexcept {
-        return static_cast<int16_t>(s1 - s2) < 0;
-    }
-
-    struct SequenceComparator {
-        bool operator()(uint16_t s1, uint16_t s2) const noexcept {
-            return SequenceLessThan(s1, s2);
-        }
-    };
 
     std::shared_ptr<rtc::PeerConnection> pc_;
     std::shared_ptr<rtc::Track> videoTrack_;
@@ -129,10 +127,9 @@ private:
     ClientConfigMessage pendingConfig_{};
     bool hasPendingConfig_{false};
 
-    std::map<uint16_t, BufferedPacket, SequenceComparator> reorderBuffer_;
+    std::mutex receiveMutex_;
+    RtpReorder<BufferedPacket> reorderBuffer_;
     std::vector<std::chrono::steady_clock::time_point> frameArrivals_;
-    uint16_t nextExpectedSeq_{0};
-    bool hasExpectedSeq_{false};
 
     std::vector<uint8_t> assembledFrameBuffer_;
     std::vector<uint8_t> fuBuffer_;
@@ -143,9 +140,6 @@ private:
     VideoInputState videoInputState_{VideoInputState::Stopped};
     Hevc::Recovery hevcRecovery_;
     std::optional<Hevc::PictureSize> videoSize_;
-    bool hasGapDetected_{false};
-    std::chrono::steady_clock::time_point gapDetectedTime_{};
-    static constexpr int64_t kReorderTimeoutMs = 8;
     static constexpr auto IDR_MIN_INTERVAL = std::chrono::milliseconds(150);
     static constexpr auto IDR_MAX_RETRY_INTERVAL = std::chrono::milliseconds(500);
     static constexpr auto VIDEO_WATCHDOG_INTERVAL = std::chrono::milliseconds(500);

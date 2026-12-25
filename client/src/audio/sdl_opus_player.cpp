@@ -64,6 +64,7 @@ void SDLOpusPlayer::Shutdown() noexcept {
     if (dev != 0) {
         SDL_CloseAudioDevice(dev);
     }
+    tail_.count = 0;
     if (decoder_) {
         opus_decoder_destroy(decoder_);
         decoder_ = nullptr;
@@ -75,6 +76,12 @@ void SDLOpusPlayer::Shutdown() noexcept {
 }
 
 bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
+    QueueSample sample;
+    return DecodeAndPlay(data, size, sample);
+}
+
+bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size, QueueSample& sample) {
+    sample = {};
     SDL_AudioDeviceID dev = deviceId_.load(std::memory_order_acquire);
     if (!decoder_ || dev == 0 || !data || size == 0) {
         return false;
@@ -94,12 +101,31 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
     }
 
     uint32_t currentQueuedBytes = SDL_GetQueuedAudioSize(dev);
+    sample.beforeMs = currentQueuedBytes * 1000.0 / (kSampleRate * kChannels * sizeof(float));
     if (currentQueuedBytes > kMaxLatencyBytes) {
-        SDL_ClearQueuedAudio(dev);
+        // The device may have consumed a block since the first query.
+        SDL_LockAudioDevice(dev);
+        const auto queued = SDL_GetQueuedAudioSize(dev);
+        bool restored = true;
+        if (queued > kMaxLatencyBytes) {
+            sample.beforeMs = queued * 1000.0 / (kSampleRate * kChannels * sizeof(float));
+            sample.cleared = true;
+            SDL_ClearQueuedAudio(dev);
+            restored = SDL_QueueAudio(dev, tail_.samples.data(),
+                                      static_cast<Uint32>(tail_.count * sizeof(float))) == 0;
+        }
+        SDL_UnlockAudioDevice(dev);
+        if (!restored) {
+            tail_.count = 0;
+            return false;
+        }
     }
 
     uint32_t bytesToWrite = static_cast<uint32_t>(samplesDecoded * kChannels * sizeof(float));
-    if (SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0) return true;
+    if (SDL_QueueAudio(dev, pcmOutBuffer_, bytesToWrite) == 0) {
+        tail_.Append(pcmOutBuffer_, bytesToWrite / sizeof(float));
+        return true;
+    }
 
     static thread_local auto nextReport = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();

@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <windows.h>
 #include <mmsystem.h>
+#include "performance_log.h"
+#include "wlan_trace.h"
+#include <string_view>
 
 #pragma comment(lib, "winmm.lib")
 
@@ -34,6 +37,10 @@ struct HostFrameSample {
     WebRTCStreamer::VideoSubmission submission{};
     double convertMs{0};
     double sendMs{0};
+    uint32_t targetBps{};
+    uint32_t configuredBps{};
+    uint64_t audioEncoded{};
+    WebRTCStreamer::FeedbackSample feedback{};
     size_t frameBytes{0};
     bool idr{false};
     bool repeat{false};
@@ -43,23 +50,38 @@ struct HostFrameSample {
 constexpr size_t HOST_SAMPLE_CAPACITY = 1024;
 using HostSampleQueue = SPSCQueue<HostFrameSample, HOST_SAMPLE_CAPACITY>;
 
-void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue) noexcept {
+void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue, bool freshLog) noexcept {
     try {
         constexpr std::streamoff MAX_LOG_BYTES = 64 * 1024 * 1024;
         std::ofstream file;
         file.exceptions(std::ios::badbit | std::ios::failbit);
-        file.open("host_perf_log.csv", std::ios::app | std::ios::ate);
+        WlanTrace wlanTrace;
+        const auto origin = VideoClock::now();
+        if (freshLog) {
+            const auto path = OpenPerformanceLog(file, "host_perf_log");
+            if (path.empty()) {
+                std::cerr << "[Host] Cannot create new CSV log\n";
+                return;
+            }
+            wlanTrace.Start(path, origin);
+            std::cout << "[Host] Recording " << path << '\n';
+        } else {
+            file.open("host_perf_log.csv", std::ios::app | std::ios::ate);
+        }
         if (file.tellp() == std::streampos(0)) {
             file << "rtp_timestamp,capture_interval_ms,convert_ms,gpu_wait_ms,encode_picture_ms,lock_bitstream_ms,"
-                    "frame_bytes,rtp_packets,send_ms,send_interval_ms,idr,repeat_frame,log_drops_total\n";
+                    "frame_bytes,rtp_packets,send_ms,send_interval_ms,idr,repeat_frame,log_drops_total";
+            if (freshLog) file << ",first_send_seq,first_send_interval_ms,packet_send_span_ms,"
+                                  "target_bps,nvenc_bps,feedback_total,feedback_loss_pct,audio_encoded_total,first_send_us";
+            file << '\n';
         }
         file << std::fixed << std::setprecision(4);
         VideoClock::time_point lastCapture{};
-        VideoClock::time_point lastSend{};
+        VideoClock::time_point lastSend{}, lastFirstSend{};
         bool havePrevious = false;
         for (;;) {
             if (file.tellp() >= std::streampos(MAX_LOG_BYTES)) {
-                std::cerr << "[Host] host_perf_log.csv reached the size limit, logging stopped\n";
+                std::cerr << "[Host] CSV reached the size limit, logging stopped. Use --record for a new file next launch.\n";
                 return;
             }
             const bool stopping = stop.stop_requested();
@@ -74,7 +96,18 @@ void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue) noexcept {
                      << sample.timings.gpuWaitMs << ',' << sample.timings.encodePictureMs << ','
                      << sample.timings.lockBitstreamMs << ',' << sample.frameBytes << ','
                      << sample.submission.packetCount << ',' << sample.sendMs << ',' << sendInterval << ','
-                     << sample.idr << ',' << sample.repeat << ',' << sample.droppedSamples << '\n';
+                     << sample.idr << ',' << sample.repeat << ',' << sample.droppedSamples;
+                if (freshLog) {
+                    const auto first = sample.submission.firstSend;
+                    file << ',' << sample.submission.firstSequence << ','
+                         << (havePrevious ? VideoMilliseconds(first - lastFirstSend).count() : 0.0) << ','
+                         << VideoMilliseconds(sample.sentAt - first).count() << ','
+                         << sample.targetBps << ',' << sample.configuredBps << ',' << sample.feedback.count << ',' << sample.feedback.lossPct
+                         << ',' << sample.audioEncoded << ','
+                         << std::chrono::duration_cast<std::chrono::microseconds>(first - origin).count();
+                    lastFirstSend = first;
+                }
+                file << '\n';
                 lastCapture = sample.capturedAt;
                 lastSend = sample.sentAt;
                 havePrevious = true;
@@ -144,7 +177,7 @@ private:
 
 }
 
-int main() {
+int main(int argc, char* argv[]) {
     try {
         rtc::InitLogger(rtc::LogLevel::Warning);
 
@@ -196,6 +229,7 @@ int main() {
             std::cerr << "[Host WARNING] WindowsInputInjector failed to initialize" << std::endl;
         }
 
+        std::atomic<uint64_t> audioEncoded{0};
         WasapiOpusCapturer audioCapturer;
             if (!audioCapturer.Initialize()) {
             std::cerr << "[Host WARNING] Audio codecs failed to initialize, audio disabled" << std::endl;
@@ -296,6 +330,7 @@ int main() {
         std::atomic<uint64_t> lastSendTimestampMs{0};
         std::atomic<uint64_t> sendFailsCount{0};
         bool recoveryFrameSubmitted = false;
+        const bool freshLog = argc > 1 && std::string_view(argv[1]) == "--record";
         HostSampleQueue samples;
         HostFrameSample sample;
         uint64_t droppedSamples = 0;
@@ -303,7 +338,7 @@ int main() {
         std::jthread sampleWriter;
         try {
             sampleWriter = std::jthread([&](std::stop_token stop) {
-                WriteHostSamples(stop, samples);
+                WriteHostSamples(stop, samples, freshLog);
                 logging.store(false, std::memory_order_relaxed);
             });
         } catch (const std::system_error& error) {
@@ -352,6 +387,10 @@ int main() {
             const auto result = repeatFrame ? encoder.EncodeLastValidSlot(requestIdr) : encoder.EncodeCurrentSlot(requestIdr);
             if (result.status == EncodeStatus::FrameReady && sample.submission.submitted &&
                 logging.load(std::memory_order_relaxed)) {
+                sample.targetBps = encConfig.bitRate;
+                sample.configuredBps = encoder.ConfiguredBitrate();
+                sample.feedback = streamer.LatestFeedback();
+                sample.audioEncoded = audioEncoded.load(std::memory_order_relaxed);
                 sample.capturedAt = now;
                 sample.timings = encoder.GetFrameTimings();
                 sample.convertMs = convertMs;
@@ -417,6 +456,7 @@ int main() {
         };
 
         audioCapturer.SetEncodedAudioCallback([&](const uint8_t* data, size_t size) {
+            audioEncoded.fetch_add(1, std::memory_order_relaxed);
             streamer.SendAudioFrame(data, size);
         });
 

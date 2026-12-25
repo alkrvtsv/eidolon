@@ -4,6 +4,8 @@
 #include "spsc_queue.h"
 #include "signaling_message.h"
 #include "decoder/ffmpeg_d3d11va_decoder.h"
+#include "decoder/frame_history.h"
+#include "decoder/video_queue_policy.h"
 #include "renderer/d3d11_renderer.h"
 #include "audio/sdl_opus_player.h"
 #include "input/input_handler.h"
@@ -23,6 +25,8 @@
 #include <chrono>
 #include <cmath>
 #include <windows.h>
+#include "performance_log.h"
+#include "wlan_trace.h"
 
 struct EncodedVideoPacket {
     std::vector<uint8_t> data;
@@ -44,30 +48,19 @@ struct FrameTiming {
     WebRTCClient::RtpFrameMetrics rtp{};
     uint64_t nackTotal{0};
     uint64_t reorderedTotal{0};
+    std::chrono::steady_clock::time_point decodeStart{};
+    double queueAgeMs{};
+    size_t queueDepth{};
+    float frameSizeKb{};
+    float intervalMs{};
+    float jitterMs{};
+    float bitrateMbps{};
+    float lossRatePct{};
+    uint64_t lostPackets{};
 };
 
 enum class VideoDecodeState { WaitingForIDR, Resetting, Decoding };
 static constexpr uint64_t INITIAL_VIDEO_GENERATION = 1;
-static constexpr size_t VIDEO_QUEUE_DEPTH_LIMIT = 12;
-static constexpr size_t VIDEO_QUEUE_CATCH_UP_DEPTH = 2;
-static constexpr auto VIDEO_CATCH_UP_BUDGET = std::chrono::milliseconds(8);
-static constexpr auto VIDEO_QUEUE_AGE_LIMIT = std::chrono::milliseconds(50);
-
-struct VideoCatchUp {
-    size_t skipped = 0;
-    std::chrono::steady_clock::time_point deadline{};
-
-    bool ShouldSkipPresent(size_t pending, std::chrono::steady_clock::time_point now) {
-        if (pending == 0) return false;
-        if (skipped == 0) {
-            if (pending < VIDEO_QUEUE_CATCH_UP_DEPTH) return false;
-            deadline = now + VIDEO_CATCH_UP_BUDGET;
-        }
-        if (now >= deadline || skipped >= VIDEO_QUEUE_DEPTH_LIMIT - 1) return false;
-        ++skipped;
-        return true;
-    }
-};
 
 static void EnableHighDPI() {
     typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(HANDLE);
@@ -262,6 +255,12 @@ int main(int argc, char* argv[]) try {
     std::atomic<bool> isLogging{false};
     std::mutex logMutex;
     std::ofstream logFile;
+    std::chrono::steady_clock::time_point recordingStart{};
+    std::ofstream markers;
+    std::ofstream traceFile;
+    WlanTrace wlanTrace;
+    std::string markerPrefix;
+    bool markerKeyDown = false;
     uint64_t loggedFrameIndex = 0;
 
     std::atomic<uint64_t> clientAssembledFrames{0};
@@ -274,27 +273,30 @@ int main(int argc, char* argv[]) try {
     std::atomic<bool> renderFailed{false};
     std::atomic<uint64_t> recoveryGeneration{INITIAL_VIDEO_GENERATION};
     std::atomic<uint64_t> abandonedVideoGeneration{0};
-    uint64_t activeDecodeGeneration = 0;
+    FrameHistory<FrameTiming, 64> history;
+    FrameTiming submitted{};
     SPSCQueue<EncodedVideoPacket, VIDEO_QUEUE_DEPTH_LIMIT> videoQueue;
     VideoCatchUp catchUp;
     bool presentationSlotReady = false;
-    std::chrono::steady_clock::time_point presentationDeadline{};
-    std::chrono::steady_clock::time_point queuedAt{};
     std::chrono::steady_clock::time_point lastLoggedPresent{};
-    FrameTiming activeTiming{};
     FrameTiming lastLoggedTiming{};
-    double queueAgeMs = 0.0;
     uint64_t depthSkips = 0;
+    uint64_t deepQueuePops = 0;
     uint64_t expiredBeforeDecode = 0;
     uint64_t expiredBeforePresent = 0;
     uint64_t waitTimeouts = 0;
     uint64_t decoderResets = 0;
     uint32_t presentedFrames = 0;
 
-    std::chrono::high_resolution_clock::time_point decodeStartTime;
     decoder.SetFrameCallback([&](const DecodedFrame& frame) {
         if (renderFailed.load(std::memory_order_relaxed)) return;
-        if (activeDecodeGeneration != recoveryGeneration.load(std::memory_order_acquire)) return;
+        const auto generation = recoveryGeneration.load(std::memory_order_acquire);
+        if (submitted.generation != generation) return;
+        const auto* matched = history.Find(frame.frameId, generation);
+        if (!matched && frame.frameId != AV_NOPTS_VALUE) return;
+        const auto& activeTiming = matched ? *matched : submitted;
+        const auto queuedAt = activeTiming.arrival;
+        const auto presentationDeadline = queuedAt + VIDEO_QUEUE_AGE_LIMIT;
         clientDecodedFrames.fetch_add(1, std::memory_order_relaxed);
         lastDecoderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()), std::memory_order_relaxed);
@@ -302,8 +304,15 @@ int main(int argc, char* argv[]) try {
             ++depthSkips;
             return;
         }
-        auto decodeEndTime = std::chrono::high_resolution_clock::now();
-        metrics.decodeTimeMs = std::chrono::duration<float, std::milli>(decodeEndTime - decodeStartTime).count();
+        const auto decodeEndTime = std::chrono::steady_clock::now();
+        metrics.decodeTimeMs = std::chrono::duration<float, std::milli>(decodeEndTime - activeTiming.decodeStart).count();
+        metrics.frameSizeKb = activeTiming.frameSizeKb;
+        metrics.videoQueueSize = activeTiming.queueDepth;
+        metrics.frameIntervalMs = activeTiming.intervalMs;
+        metrics.frameJitterMs = activeTiming.jitterMs;
+        metrics.bitrateMbps = activeTiming.bitrateMbps;
+        metrics.lossRatePct = activeTiming.lossRatePct;
+        metrics.lostPacketsTotal = activeTiming.lostPackets;
 
         metrics.hostWidth = frame.width;
         metrics.hostHeight = frame.height;
@@ -334,7 +343,7 @@ int main(int argc, char* argv[]) try {
                 ++expiredBeforePresent;
                 return;
             }
-            if (activeDecodeGeneration != recoveryGeneration.load(std::memory_order_acquire)) return;
+            if (generation != recoveryGeneration.load(std::memory_order_acquire)) return;
         }
 
         auto t0 = std::chrono::high_resolution_clock::now();
@@ -357,11 +366,11 @@ int main(int argc, char* argv[]) try {
 
         if (isLogging.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(logMutex);
-            if (logFile.is_open()) {
+            if (logFile.is_open() && presentedAt >= recordingStart) {
                 const double intervalMs = loggedFrameIndex == 0 ? 0.0 :
                     std::chrono::duration<double, std::milli>(presentedAt - lastLoggedPresent).count();
                 const uint32_t ticks = activeTiming.rtpTimestamp - lastLoggedTiming.rtpTimestamp;
-                const bool comparable = loggedFrameIndex != 0 &&
+                const bool comparable = matched && loggedFrameIndex != 0 && lastLoggedTiming.assemblyIndex != 0 &&
                     activeTiming.generation == lastLoggedTiming.generation &&
                     activeTiming.assemblyIndex > lastLoggedTiming.assemblyIndex &&
                     ticks != 0 && ticks < 0x80000000u;
@@ -374,7 +383,7 @@ int main(int argc, char* argv[]) try {
                     Milliseconds(rtp.firstPacket - lastLoggedTiming.rtp.firstPacket).count() : 0.0;
                 const double lastPacketIntervalMs = comparable ?
                     Milliseconds(rtp.lastPacket - lastLoggedTiming.rtp.lastPacket).count() : 0.0;
-                lastLoggedTiming = activeTiming;
+                lastLoggedTiming = matched ? activeTiming : FrameTiming{};
                 lastLoggedPresent = presentedAt;
                 loggedFrameIndex++;
                 logFile << loggedFrameIndex << ","
@@ -392,7 +401,7 @@ int main(int argc, char* argv[]) try {
                         << metrics.renderTimeMs << ","
                         << metrics.videoQueueSize << ","
                         << intervalMs << ","
-                        << queueAgeMs << ","
+                        << activeTiming.queueAgeMs << ","
                         << std::chrono::duration<double, std::milli>(presentedAt - queuedAt).count() << ","
                         << depthSkips << ","
                         << expiredBeforeDecode << ","
@@ -400,12 +409,12 @@ int main(int argc, char* argv[]) try {
                         << waitTimeouts << ","
                         << clientQueuePushFails.load(std::memory_order_relaxed) << ","
                         << decoderResets << ","
-                        << activeDecodeGeneration << ","
+                        << generation << ","
                         << hostIntervalMs << ","
                         << arrivalIntervalMs << ","
                         << arrivalIntervalMs - hostIntervalMs << ","
-                        << activeTiming.rtpTimestamp << ","
-                        << activeTiming.assemblyIndex << ","
+                        << lastLoggedTiming.rtpTimestamp << ","
+                        << lastLoggedTiming.assemblyIndex << ","
                         << firstPacketIntervalMs << ","
                         << lastPacketIntervalMs << ","
                         << Milliseconds(rtp.lastPacket - rtp.firstPacket).count() << ","
@@ -413,7 +422,14 @@ int main(int argc, char* argv[]) try {
                         << rtp.reorderWaitMs << ","
                         << rtp.packetCount << ","
                         << activeTiming.nackTotal << ","
-                        << activeTiming.reorderedTotal << "\n";
+                        << activeTiming.reorderedTotal << "," << (matched ? 1 : 0) << ","
+                        << (matched ? int(rtp.firstArrival.sequence) : -1) << ","
+                        << (matched ? rtp.firstArrival.previousSequence : -1) << ","
+                        << (matched ? rtp.firstArrival.previousCallbackMs : -1) << ","
+                        << (matched ? rtp.firstArrival.idleMs : -1) << ","
+                        << std::chrono::duration_cast<std::chrono::microseconds>(presentedAt - recordingStart).count()
+                        << "," << deepQueuePops
+                        << "\n";
             }
         }
     });
@@ -554,6 +570,7 @@ int main(int argc, char* argv[]) try {
 
         EncodedVideoPacket pkt;
         if (videoQueue.Pop(pkt)) {
+            if (videoQueue.Size() >= VIDEO_QUEUE_NORMAL_DEPTH) ++deepQueuePops;
             if (!applyPendingReset()) break;
             if (pkt.generation != decoderGeneration ||
                 pkt.generation == abandonedVideoGeneration.load(std::memory_order_relaxed) ||
@@ -567,31 +584,21 @@ int main(int argc, char* argv[]) try {
             if (pkt.generation != recoveryGeneration.load(std::memory_order_acquire)) {
                 continue;
             }
-            queuedAt = pkt.queuedAt;
-            presentationDeadline = queuedAt + VIDEO_QUEUE_AGE_LIMIT;
             const auto dequeuedAt = std::chrono::steady_clock::now();
-            if (dequeuedAt >= presentationDeadline) {
+            if (dequeuedAt >= pkt.queuedAt + VIDEO_QUEUE_AGE_LIMIT) {
                 ++expiredBeforeDecode;
                 abandonedVideoGeneration.store(decoderGeneration, std::memory_order_release);
                 continue;
             }
-            const auto queuedDepth = videoQueue.Size();
-            queueAgeMs = std::chrono::duration<double, std::milli>(dequeuedAt - queuedAt).count();
-
-            metrics.frameSizeKb = static_cast<float>(pkt.data.size() - AV_INPUT_BUFFER_PADDING_SIZE) / 1024.0f;
-            metrics.videoQueueSize = queuedDepth;
-            metrics.frameIntervalMs = pkt.frameIntervalMs;
-            metrics.frameJitterMs = pkt.frameJitterMs;
-            metrics.bitrateMbps = pkt.networkMetrics.bitrateMbps;
-            metrics.lossRatePct = pkt.networkMetrics.lossRatePct;
-            metrics.lostPacketsTotal = pkt.networkMetrics.lostPacketsTotal;
-
-            activeTiming = {pkt.queuedAt, pkt.generation, pkt.assemblyIndex,
-                            static_cast<uint32_t>((pkt.captureTimestampUs * 9 + 99) / 100),
-                            pkt.networkMetrics.rtp, pkt.networkMetrics.nackTotal, pkt.networkMetrics.reorderedTotal};
-            decodeStartTime = std::chrono::high_resolution_clock::now();
-            activeDecodeGeneration = pkt.generation;
-            const auto decodeStatus = decoder.Decode(pkt.data, true);
+            submitted = {pkt.queuedAt, pkt.generation, pkt.assemblyIndex,
+                         static_cast<uint32_t>((pkt.captureTimestampUs * 9 + 99) / 100),
+                         pkt.networkMetrics.rtp, pkt.networkMetrics.nackTotal, pkt.networkMetrics.reorderedTotal,
+                         dequeuedAt, std::chrono::duration<double, std::milli>(dequeuedAt - pkt.queuedAt).count(),
+                         videoQueue.Size(), static_cast<float>(pkt.data.size() - AV_INPUT_BUFFER_PADDING_SIZE) / 1024.0f,
+                         pkt.frameIntervalMs, pkt.frameJitterMs, pkt.networkMetrics.bitrateMbps,
+                         pkt.networkMetrics.lossRatePct, pkt.networkMetrics.lostPacketsTotal};
+            history.Store(submitted);
+            const auto decodeStatus = decoder.Decode(pkt.data, static_cast<int64_t>(pkt.assemblyIndex), true);
             if (decodeStatus == DecodeStatus::Failed) {
                 renderFailed.store(true, std::memory_order_relaxed);
                 break;
@@ -687,7 +694,10 @@ int main(int argc, char* argv[]) try {
     });
 
     client.SetAudioCallback([&](const uint8_t* data, size_t size) {
-        audioPlayer.DecodeAndPlay(data, size);
+        const auto at = std::chrono::steady_clock::now();
+        SDLOpusPlayer::QueueSample sample;
+        const bool ok = audioPlayer.DecodeAndPlay(data, size, sample);
+        client.trace.RecordAudio(at, sample.beforeMs, sample.cleared, ok);
     });
 
     client.SetCursorShapeCallback([&cursorShapes, cursorShapeEventId](const CursorShapeMessage& shape, const uint8_t* data) {
@@ -732,6 +742,13 @@ int main(int argc, char* argv[]) try {
 
     ws.open(signalingUrl);
 
+    auto stopTrace = [&] {
+        wlanTrace.Stop();
+        if (!traceFile.is_open()) return;
+        client.trace.Drain(traceFile, std::chrono::steady_clock::now(), true);
+        traceFile.close();
+        if (!traceFile) std::cerr << "[Client] Incomplete stream trace\n";
+    };
     bool running = true;
     SDL_Event event;
 
@@ -750,34 +767,73 @@ int main(int argc, char* argv[]) try {
             } else if (event.type == SDL_QUIT) {
                 running = false;
                 break;
+            } else if (event.type == SDL_KEYUP && event.key.keysym.scancode == SDL_SCANCODE_F8 && markerKeyDown) {
+                markerKeyDown = false;
+            } else if (event.type == SDL_KEYDOWN && event.key.keysym.scancode == SDL_SCANCODE_F8 &&
+                       ((markerKeyDown && event.key.repeat) || (isLogging.load() && !event.key.repeat))) {
+                if (event.key.repeat) continue;
+                markerKeyDown = true;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - recordingStart).count();
+                if (!markers.is_open()) {
+                    const auto path = OpenPerformanceLog(markers, markerPrefix.c_str());
+                    if (path.empty()) {
+                        std::cerr << "[Client] Cannot create marker log\n";
+                        continue;
+                    }
+                    markers << "elapsed_us\n";
+                    std::cout << "[Client] Markers in " << path << '\n';
+                }
+                markers << elapsed << std::endl;
+                if (!markers) std::cerr << "[Client] Cannot save marker\n";
+                else std::cout << "[Client] Marked at " << elapsed / 1000 << " ms\n";
             } else if (event.type == SDL_KEYDOWN) {
+                const auto key = event.key.keysym.scancode;
+                if (event.key.keysym.scancode == SDL_SCANCODE_F8) markerKeyDown = false;
                 bool isCtrl = (SDL_GetModState() & KMOD_CTRL) != 0;
                 bool isShift = (SDL_GetModState() & KMOD_SHIFT) != 0;
 
                 if (isCtrl && isShift && event.key.keysym.scancode == SDL_SCANCODE_H) {
                     toggleHudRequested.store(true);
                     signalVideo();
-                } else if (isCtrl && isShift && event.key.keysym.scancode == SDL_SCANCODE_L) {
+                } else if (isCtrl && isShift && key == SDL_SCANCODE_L) {
+                    if (event.key.repeat) continue;
                     if (!isLogging.load()) {
                         std::lock_guard<std::mutex> lock(logMutex);
-                        logFile.open("perf_log.csv", std::ios::out | std::ios::trunc);
-                        if (logFile.is_open()) {
+                        const auto path = OpenPerformanceLog(logFile, "perf_log");
+                        if (!path.empty()) {
                             logFile << "frame_index,fps,bitrate_mbps,frame_kb,loss_pct,lost_total,interval_ms,jitter_ms,wait_ms,decode_ms,blt_ms,present_ms,render_ms,queue_size,"
                                        "present_interval_ms,queue_age_ms,age_at_present_ms,depth_skips_total,expired_before_decode_total,"
                                        "expired_before_present_total,wait_timeouts_total,queue_rejects_total,decoder_resets_total,generation,"
                                        "host_interval_ms,arrival_interval_ms,delivery_delta_ms,rtp_timestamp,assembly_index,"
                                        "first_packet_interval_ms,last_packet_interval_ms,assembly_span_ms,max_packet_gap_ms,"
-                                       "reorder_wait_ms,rtp_packet_count,nack_total,reordered_total\n";
+                                       "reorder_wait_ms,rtp_packet_count,nack_total,reordered_total,timing_valid,"
+                                       "first_recv_seq,prev_recv_seq,prev_callback_ms,callback_idle_ms,elapsed_us,deep_queue_pops_total\n";
+                            markerPrefix = "marks_" + path.substr(0, path.size() - 4);
+                            recordingStart = std::chrono::steady_clock::now();
+                            wlanTrace.Start(path, recordingStart);
+                            const auto prefix = "trace_" + path.substr(0, path.size() - 4);
+                            const auto tracePath = OpenPerformanceLog(traceFile, prefix.c_str());
+                            if (!tracePath.empty()) {
+                                client.trace.Start(traceFile, recordingStart);
+                                std::cout << "[Client] Stream trace in " << tracePath << '\n';
+                            } else {
+                                std::cerr << "[Client] Cannot create stream trace\n";
+                            }
                             loggedFrameIndex = 0;
                             isLogging.store(true);
-                            std::cout << "[Client] Started CSV logging to perf_log.csv" << std::endl;
+                            std::cout << "[Client] Started CSV logging to " << path << " (F8 marks a stutter)" << std::endl;
+                        } else {
+                            std::cerr << "[Client] Cannot create new CSV log\n";
                         }
                     } else {
                         isLogging.store(false);
+                        stopTrace();
+                        if (markers.is_open()) markers.close();
                         std::lock_guard<std::mutex> lock(logMutex);
                         if (logFile.is_open()) {
                             logFile.close();
-                            std::cout << "[Client] Stopped CSV logging. Saved to perf_log.csv" << std::endl;
+                            std::cout << "[Client] Stopped CSV logging" << std::endl;
                         }
                     }
                 } else {
@@ -803,8 +859,10 @@ int main(int argc, char* argv[]) try {
                 inputHandler.ProcessEvent(event);
             }
         }
+        if (traceFile.is_open()) client.trace.Drain(traceFile, std::chrono::steady_clock::now());
         SDL_Delay(1);
     }
+    stopTrace();
 
     return renderFailed.load(std::memory_order_relaxed) ? -1 : 0;
 } catch (const std::exception& error) {

@@ -84,6 +84,7 @@ void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
     float lossRate = static_cast<float>(fb.lostPackets) / static_cast<float>(totalPackets);
     auto now = std::chrono::steady_clock::now();
 
+    feedback_.store({LatestFeedback().count + 1, lossRate * 100.0f}, std::memory_order_relaxed);
     if (lossRate > 0.05f) {
         uint32_t newBitrate = static_cast<uint32_t>(currentBitrateBps_ * 0.85f);
         newBitrate = std::clamp(newBitrate, (std::min)(kMinBitrateBps, maxBitrateBps_), maxBitrateBps_);
@@ -192,6 +193,8 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
             if (config->maxBitrateKbps > 0) {
                 maxBitrateBps_ = config->maxBitrateKbps * 1000;
                 currentBitrateBps_ = (std::min)(currentBitrateBps_, maxBitrateBps_);
+                // Apply the ceiling even if the controller is already at it.
+                if (bitrateChangeCallback_) bitrateChangeCallback_(currentBitrateBps_);
             }
             if (clientConfigCallback_) {
                 clientConfigCallback_(*config);
@@ -315,7 +318,8 @@ void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
     }
 }
 
-bool WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp) {
+bool WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, bool marker, uint32_t rtpTimestamp,
+                                   VideoSubmission& submission) {
     if (!videoTrack_ || !videoTrack_->isOpen()) return false;
 
     size_t packetSize = ProtocolLimits::RTP_HEADER_BYTES + payloadSize;
@@ -351,6 +355,10 @@ bool WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, b
     }
 
     rtc::binary bin(reinterpret_cast<const std::byte*>(rtp), reinterpret_cast<const std::byte*>(rtp + packetSize));
+    if (submission.packetCount++ == 0) {
+        submission.firstSequence = currentSeq;
+        submission.firstSend = std::chrono::steady_clock::now();
+    }
     return videoTrack_->send(std::move(bin));
 }
 
@@ -412,7 +420,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
         bool sawVideoNal = false;
         bool recoveryPoint = false;
         bool allPacketsSent = true;
-        size_t packetCount = 0;
+        VideoSubmission submission{};
         for (size_t nalIdx = 0; nalIdx < nals.size(); ++nalIdx) {
             const auto& nal = nals[nalIdx];
             if (nal.payloadSize < 2) return {};
@@ -431,8 +439,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
 
             if (nalSize <= ProtocolLimits::RTP_PAYLOAD_BYTES) {
                 bool marker = isLastNal;
-                allPacketsSent = SendRtpPacket(nalData, nalSize, marker, rtpTimestamp) && allPacketsSent;
-                ++packetCount;
+                allPacketsSent = SendRtpPacket(nalData, nalSize, marker, rtpTimestamp, submission) && allPacketsSent;
             } else {
                 uint8_t nalHeader0 = nalData[0];
                 uint8_t nalHeader1 = nalData[1];
@@ -456,8 +463,7 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
                     std::memcpy(fuPacket.data() + 3, payloadData, chunkPayloadSize);
 
                     bool marker = isLastNal && isEnd;
-                    allPacketsSent = SendRtpPacket(fuPacket.data(), fuPacket.size(), marker, rtpTimestamp) && allPacketsSent;
-                    ++packetCount;
+                    allPacketsSent = SendRtpPacket(fuPacket.data(), fuPacket.size(), marker, rtpTimestamp, submission) && allPacketsSent;
 
                     payloadData += chunkPayloadSize;
                     payloadRemaining -= chunkPayloadSize;
@@ -466,7 +472,10 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
             }
         }
 
-        return {allPacketsSent, allPacketsSent && recoveryPoint, rtpTimestamp, packetCount};
+        submission.submitted = allPacketsSent;
+        submission.recoveryPoint = allPacketsSent && recoveryPoint;
+        submission.rtpTimestamp = rtpTimestamp;
+        return submission;
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Host WARNING] SendVideoFrame: " << e.what() << std::endl;
         return {};

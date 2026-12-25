@@ -20,7 +20,7 @@ public:
     bool Initialize(ID3D11Device* device, ID3D11DeviceContext* context) override;
     void Shutdown() noexcept override;
 
-    DecodeStatus Decode(std::span<const uint8_t> paddedFrame, bool render = true) override;
+    DecodeStatus Decode(std::span<const uint8_t> paddedFrame, int64_t frameId, bool render) override;
     bool Flush() noexcept override;
     void SetFrameCallback(std::function<void(const DecodedFrame&)> callback) override {
         frameCallback_ = std::move(callback);
