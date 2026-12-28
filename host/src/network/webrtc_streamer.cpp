@@ -16,7 +16,6 @@ WebRTCStreamer::~WebRTCStreamer() noexcept {
 }
 
 bool WebRTCStreamer::Initialize() {
-    signalingClosed_ = false;
     sessionExecutor_.Start([this] { CloseSession(); });
     return true;
 }
@@ -226,13 +225,11 @@ void WebRTCStreamer::ProcessSignalingMessage(const std::string& msg) {
 
 void WebRTCStreamer::OnSignalingDisconnected() {
     sessionExecutor_.Bind([this] {
-        signalingClosed_ = true;
         CloseSession();
     })();
 }
 
 void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
-    if (signalingClosed_) return;
     try {
         const auto data = ParseSignalingMessage(msg);
         const auto* type = FindSignalingString(data, "type");

@@ -102,7 +102,6 @@ private:
     bool inputStateClosed_{false};
     std::optional<uint32_t> lastAbsoluteInputSequence_;
     bool hasRemoteDescription_{false};
-    bool signalingClosed_{false};
     std::string signalingSessionId_;
     std::vector<rtc::Candidate> pendingCandidates_;
 

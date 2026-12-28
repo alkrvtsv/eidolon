@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from signaling.main import Signaling
+from signaling.main import PROTOCOL_VERSION, STREAM_PROFILE, Signaling
 
 
 class Peer:
@@ -14,12 +14,45 @@ class Peer:
         self.messages.append(json.loads(message))
 
 
+class Registration(Peer):
+    def __init__(self, role):
+        super().__init__()
+        self.role = role
+
+    async def __aiter__(self):
+        yield json.dumps({"type": "register", "role": self.role,
+                          "version": PROTOCOL_VERSION, "profile": STREAM_PROFILE})
+
+
 class RestartTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.server = Signaling()
         self.server.clients = {"host": Peer(), "client": Peer()}
         await self.server.start_session()
         self.request = self.server.session_message("restart")
+
+    async def test_duplicate_registration_preserves_live_session(self):
+        original = self.server.clients.copy()
+        for role in original:
+            duplicate = Registration(role)
+            await self.server.handle(duplicate)
+            self.assertEqual(self.server.clients, original)
+            self.assertEqual(self.server.session_id, self.request["sessionId"])
+            self.assertEqual(duplicate.messages, [])
+        for peer in original.values():
+            self.assertEqual(len(peer.messages), 1)
+
+    async def test_rejoin_after_previous_connection_closed(self):
+        await self.server.end_session()
+        del self.server.clients["client"]
+        replacement = Registration("client")
+        await self.server.handle(replacement)
+        self.assertEqual([m["type"] for m in replacement.messages], ["start_session"])
+        self.assertNotEqual(replacement.messages[0]["sessionId"], self.request["sessionId"])
+        self.assertEqual(list(self.server.clients), ["host"])
+        notice = self.server.clients["host"].messages[-1]
+        self.assertEqual(notice["type"], "end_session")
+        self.assertEqual(notice["sessionId"], replacement.messages[0]["sessionId"])
 
     async def test_restart_once_and_ignore_late_messages(self):
         previous = self.server.session_id

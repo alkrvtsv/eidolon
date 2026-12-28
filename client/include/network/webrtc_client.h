@@ -123,7 +123,6 @@ private:
     std::atomic<bool> connected_{false};
     bool hasRemoteDescription_{false};
     bool restartRequested_{false};
-    bool signalingClosed_{false};
     std::string signalingSessionId_;
     std::vector<rtc::Candidate> pendingCandidates_;
 

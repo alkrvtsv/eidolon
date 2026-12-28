@@ -8,7 +8,7 @@
 #include "encoder/nvenc_encoder.h"
 #include "audio/wasapi_opus_capturer.h"
 #include "input/windows_input_injector.h"
-#include "network/signaling_client.h"
+#include "signaling_client.h"
 #include "network/webrtc_streamer.h"
 #include <rtc/rtc.hpp>
 #include <iostream>
@@ -229,15 +229,11 @@ int main(int argc, char* argv[]) {
             return -1;
         }
 
-        SignalingClient signaling("ws://127.0.0.1:8080");
+        SignalingClient signaling("ws://127.0.0.1:8080", "host");
         signaling.SetOnMessageCallback([&](const std::string& msg) {
             streamer.ProcessSignalingMessage(msg);
         });
-        signaling.SetOnStateChangeCallback([&](bool connected) {
-            if (!connected) {
-                streamer.OnSignalingDisconnected();
-            }
-        });
+        signaling.SetOnDisconnectCallback([&] { streamer.OnSignalingDisconnected(); });
 
         streamer.SetSignalingSender([&](const std::string& msg) {
             signaling.SendText(msg);

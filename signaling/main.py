@@ -103,8 +103,12 @@ class Signaling:
                                                         "profile": STREAM_PROFILE})
                             return
 
+                        # A reconnect must not evict a live peer. Returning closes only
+                        # this socket; the caller can retry once the old handler exits.
+                        if requested_role in self.clients:
+                            logging.info("Role already in use: %s", requested_role)
+                            return
                         role = requested_role
-                        await self.end_session()
                         self.clients[role] = websocket
                         logging.info("Registered: %s", role)
                         await self.start_session()
@@ -119,9 +123,12 @@ class Signaling:
                     await self.end_session()
                     logging.info("Disconnected: %s", role)
 
+KEEPALIVE = dict(ping_interval=2, ping_timeout=4, close_timeout=1)
+
+
 async def main():
     signaling = Signaling()
-    async with websockets.serve(signaling.handle, "0.0.0.0", 8080):
+    async with websockets.serve(signaling.handle, "0.0.0.0", 8080, **KEEPALIVE):
         logging.info("Сигнальный сервер запущен на ws://0.0.0.0:8080")
         await asyncio.Future()
 

@@ -15,7 +15,6 @@ WebRTCClient::~WebRTCClient() noexcept {
 
 bool WebRTCClient::Initialize() {
     Shutdown();
-    signalingClosed_ = false;
     sessionExecutor_.Start([this] { CloseSession(); }, [this] { OnSessionDeadline(); });
     return true;
 }
@@ -462,13 +461,11 @@ void WebRTCClient::ProcessSignalingMessage(const std::string& msg) {
 
 void WebRTCClient::OnSignalingDisconnected() {
     sessionExecutor_.Bind([this] {
-        signalingClosed_ = true;
         CloseSession();
     })();
 }
 
 void WebRTCClient::HandleSignalingMessage(const std::string& msg) {
-    if (signalingClosed_) return;
     try {
         const auto data = ParseSignalingMessage(msg);
         const auto* type = FindSignalingString(data, "type");

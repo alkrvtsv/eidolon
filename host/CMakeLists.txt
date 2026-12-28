@@ -10,7 +10,6 @@ add_executable(eidolon_host
     src/encoder/nvenc_encoder.cpp
     src/audio/wasapi_opus_capturer.cpp
     src/input/windows_input_injector.cpp
-    src/network/signaling_client.cpp
     src/network/webrtc_streamer.cpp
 )
 

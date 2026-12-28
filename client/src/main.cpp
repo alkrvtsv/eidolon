@@ -1,8 +1,7 @@
 #include "protocol.h"
-#include "rtc_send.h"
 #include "mmcss.h"
 #include "spsc_queue.h"
-#include "signaling_message.h"
+#include "signaling_client.h"
 #include "decoder/ffmpeg_d3d11va_decoder.h"
 #include "decoder/frame_history.h"
 #include "decoder/video_queue_policy.h"
@@ -459,19 +458,12 @@ int main(int argc, char* argv[]) try {
         recoveryGeneration.fetch_add(1, std::memory_order_release);
         signalVideo();
     };
-    rtc::WebSocket ws;
-    auto signalingCallbacks = std::make_shared<SessionGate>();
+    SignalingClient signaling(signalingUrl, "client");
     std::thread renderThread;
     auto stopRuntime = [&](WebRTCClient* activeClient) noexcept {
         inputHandler.SetInputCallback({});
-        signalingCallbacks->Retire();
+        signaling.Disconnect();
         activeClient->Shutdown();
-        try {
-            ws.resetCallbacks();
-            ws.close();
-        } catch (const std::exception& error) {
-            std::cerr << "[Client ERROR] WebSocket close failed: " << error.what() << std::endl;
-        }
 
         renderRunning.store(false, std::memory_order_relaxed);
         signalVideo();
@@ -711,37 +703,10 @@ int main(int argc, char* argv[]) try {
         cursorPositions.Push(cursorPositionEventId, std::make_unique<CursorPositionMessage>(pos));
     });
 
-    ws.onOpen(SessionGate::Guard(signalingCallbacks, [&]() {
-        std::cout << "[Client WS] Connected, registering as client..." << std::endl;
-        if (TrySendRtc(ws, MakeSignalingRegistration("client").dump(), "Register Client") == RtcSendResult::Failed) {
-            client.OnSignalingDisconnected();
-        }
-    }));
-
-    ws.onMessage(SessionGate::Guard(signalingCallbacks, [&](std::variant<rtc::binary, std::string> data) {
-        const auto limit = ws.maxMessageSize();
-        if (const auto* message = std::get_if<std::string>(&data);
-            message && !message->empty() && message->size() <= limit) {
-            client.ProcessSignalingMessage(*message);
-        } else if (const auto* bin = std::get_if<rtc::binary>(&data);
-                   bin && !bin->empty() && bin->size() <= limit) {
-            client.ProcessSignalingMessage(std::string(reinterpret_cast<const char*>(bin->data()), bin->size()));
-        }
-    }));
-    ws.onClosed(SessionGate::Guard(signalingCallbacks, [&]() {
-        client.OnSignalingDisconnected();
-    }));
-    ws.onError(SessionGate::Guard(signalingCallbacks, [&](const std::string&) {
-        client.OnSignalingDisconnected();
-    }));
-
-    client.SetSignalingSender([&](const std::string& msg) {
-        if (ws.isOpen() && TrySendRtc(ws, msg, "Send Client signaling message") == RtcSendResult::Failed) {
-            client.OnSignalingDisconnected();
-        }
-    });
-
-    ws.open(signalingUrl);
+    signaling.SetOnMessageCallback([&](const std::string& msg) { client.ProcessSignalingMessage(msg); });
+    signaling.SetOnDisconnectCallback([&] { client.OnSignalingDisconnected(); });
+    client.SetSignalingSender([&](const std::string& msg) { signaling.SendText(msg); });
+    signaling.Connect();
 
     auto stopTrace = [&] {
         wlanTrace.Stop();
