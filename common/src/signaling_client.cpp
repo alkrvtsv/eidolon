@@ -14,6 +14,9 @@ SignalingClient::~SignalingClient() noexcept {
 
 void SignalingClient::Connect() {
     if (started_) return;
+    firstAttempt_ = true;
+    delay_ = 500ms;
+    fastRetryUntil_ = {};
     executor_.Start([this] { Close(true); }, [this] { Open(); });
     started_ = true;
     executor_.ScheduleEarlier(std::chrono::steady_clock::now());
@@ -25,9 +28,12 @@ void SignalingClient::Disconnect() noexcept {
 }
 
 void SignalingClient::Open() {
-    ConnectionLog::Event("ws_connect");
     rtc::WebSocket::Configuration config;
-    config.connectionTimeout = std::chrono::steady_clock::now() < fastRetryUntil_ ? 2s : 5s;
+    // Retry a stalled first handshake promptly, then allow slow links the full timeout.
+    const bool firstClientAttempt = std::exchange(firstAttempt_, false) && role_ == "client";
+    const auto timeout = firstClientAttempt || std::chrono::steady_clock::now() < fastRetryUntil_ ? 2s : 5s;
+    config.connectionTimeout = timeout;
+    ConnectionLog::Event("ws_connect", "timeout_s", timeout.count());
     config.pingInterval = 2s;
     config.maxOutstandingPings = 3;
     ws_ = std::make_shared<rtc::WebSocket>(config);
@@ -66,9 +72,16 @@ void SignalingClient::Open() {
         ConnectionLog::Event("ws_closed");
         Close(true);
     }));
-    ws_->onError(executor_.Bind([this, id](std::string) {
+    ws_->onError(executor_.Bind([this, id](std::string error) {
         if (id != generation_) return;
-        ConnectionLog::Event("ws_error");
+        // Only emit known categories, never raw library or peer-supplied text.
+        const char* cause = "other";
+        if (error == "Connection timed out") cause = "timeout";
+        else if (error == "TCP connection failed") cause = "tcp";
+        else if (error == "WebSocket connection failed") cause = "websocket";
+        else if (error == "TLS connection failed") cause = "tls";
+        else if (error == "Proxy connection failed") cause = "proxy";
+        ConnectionLog::Event("ws_error", cause);
         Close(true);
     }));
     ws_->open(serverUrl_);

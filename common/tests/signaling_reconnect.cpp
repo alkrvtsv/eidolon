@@ -1,8 +1,42 @@
+#include <winsock2.h>
 #include "signaling_client.h"
 #include "signaling_message.h"
 #include <rtc/websocketserver.hpp>
 
 using namespace std::chrono_literals;
+
+// Simulate a TCP connection that never completes the WebSocket handshake.
+// Leave the first socket open while waiting for the client's next attempt.
+static bool CheckStalledHandshake() {
+    struct Socket {
+        SOCKET value;
+        ~Socket() { if (value != INVALID_SOCKET) closesocket(value); }
+    };
+    const Socket listener{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto* address = reinterpret_cast<sockaddr*>(&local);
+    int length = sizeof(local);
+    if (listener.value == INVALID_SOCKET || bind(listener.value, address, length) ||
+        getsockname(listener.value, address, &length) || listen(listener.value, 2)) return false;
+    auto acceptAttempt = [&] {
+        fd_set readSet{};
+        FD_SET(listener.value, &readSet);
+        timeval timeout{4, 0};
+        if (select(0, &readSet, nullptr, nullptr, &timeout) != 1) return INVALID_SOCKET;
+        return accept(listener.value, nullptr, nullptr);
+    };
+    SignalingClient peer("ws://127.0.0.1:" + std::to_string(ntohs(local.sin_port)), "client");
+    peer.Connect();
+    const Socket first{acceptAttempt()};
+    if (first.value == INVALID_SOCKET) return false;
+    const auto start = std::chrono::steady_clock::now();
+    const Socket second{acceptAttempt()};
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    peer.Disconnect();
+    return second.value != INVALID_SOCKET && elapsed >= 2s && elapsed < 4s;
+}
 
 template<class Predicate>
 bool WaitFor(Predicate ready) {
@@ -60,6 +94,11 @@ int CheckRole(const std::string& role) {
 }
 
 int main() {
+    WSADATA data{};
+    if (WSAStartup(MAKEWORD(2, 2), &data)) return 10;
+    const bool retried = CheckStalledHandshake();
+    WSACleanup();
+    if (!retried) return 11;
     if (const auto result = CheckRole("client")) return result;
     return CheckRole("host");
 }

@@ -33,6 +33,7 @@ private:
     bool started_{false};
     // Everything below runs on the executor. A transport can emit both error and close.
     std::shared_ptr<rtc::WebSocket> ws_;
+    bool firstAttempt_{true};
     uint64_t generation_{};
     bool registered_{false};
     bool sessionStarted_{false};
