@@ -1,6 +1,5 @@
 #include "network/video_rates.h"
 
-// Baseline for comparing FPS adaptation against the current bitrate-only policy.
 // Model one feedback report every 200 ms, with no network or encoder delays.
 static bool CheckLossBurst(int lossyReports, uint32_t minimumBps, int cleanReports) {
     using namespace std::chrono_literals;
@@ -20,13 +19,61 @@ static bool CheckLossBurst(int lossyReports, uint32_t minimumBps, int cleanRepor
     for (int i = 0; i < 45; ++i) report(0);
     if (controller.Target().bitrateBps != ceiling) return false;
     for (int i = 0; i < lossyReports; ++i) {
-        if (report(0.10f) < minimumBps || controller.Target().fps != 120) return false;
+        if (report(0.10f) < minimumBps || controller.Target().fps != (i < 11 ? 120u : 60u)) return false;
     }
     if (controller.Target().bitrateBps != minimumBps) return false;
     for (int i = 1; i < cleanReports; ++i) {
-        if (report(0) >= ceiling || controller.Target().fps != 120) return false;
+        const auto expectedFps = lossyReports >= 12 && i < 16 ? 60u : 120u;
+        if (report(0) >= ceiling || controller.Target().fps != expectedFps) return false;
     }
     return report(0) == ceiling && controller.Target().fps == 120;
+}
+
+static bool CheckFpsTransitions() {
+    using namespace std::chrono_literals;
+    VideoRateController controller;
+    VideoRateController::Clock::time_point now{};
+    ClientConfigMessage config;
+    config.refreshRate = 120;
+    config.maxBitrateKbps = 8'000;
+    controller.BeginSession(now);
+    controller.Configure(config, now);
+    auto report = [&](float loss) {
+        now += 200ms;
+        return controller.OnFeedback(loss, now);
+    };
+    // At the bitrate floor an FPS-only change must still notify the host.
+    for (int i = 0; i < 5; ++i) if (report(0.1f)) return false;
+    now += 2s; // A gap in feedback cannot count as sustained loss.
+    for (int i = 0; i < 5; ++i) if (report(0.1f)) return false;
+    if (!report(0.1f) || controller.Target().fps != 60) return false;
+    controller.Configure(config, now);
+    if (controller.Target().fps != 60) return false;
+    for (int i = 0; i < 15; ++i) if (report(0)) return false;
+    if (report(0.02f)) return false;
+    for (int i = 0; i < 15; ++i) if (report(0.01f)) return false;
+    if (!report(0.01f) || controller.Target().fps != 120) return false;
+    for (int i = 0; i < 24; ++i) if (report(0.1f)) return false;
+    if (!report(0.1f) || controller.Target().fps != 60) return false;
+    controller.BeginSession(now);
+    controller.Configure(config, now);
+    if (controller.Target().fps != 120) return false;
+    config.refreshRate = 60;
+    controller.Configure(config, now);
+    for (int i = 0; i < 30; ++i) if (report(0.1f)) return false;
+    if (controller.Target().fps != 60) return false;
+    config.refreshRate = 144;
+    controller.Configure(config, now);
+    // Queued reports delivered together cannot substitute for elapsed time.
+    for (int i = 0; i < 20; ++i) if (controller.OnFeedback(0.1f, now)) return false;
+    for (int i = 0; i < 4; ++i) if (report(0.1f)) return false;
+    if (!report(0.1f) || controller.Target().fps != 72) return false;
+    for (int i = 0; i < 15; ++i) if (report(0)) return false;
+    now += 1s;
+    if (report(0) || controller.Target().fps != 72) return false;
+    config.refreshRate = 30;
+    controller.Configure(config, now);
+    return controller.Target().fps == 30;
 }
 
 int main() {
@@ -69,5 +116,6 @@ int main() {
     if (bps() != 35'000'000 || controller.Target().fps != 60) return 13;
     if (!CheckLossBurst(1, 42'500'000, 24)) return 15;
     if (!CheckLossBurst(12, 8'000'000, 126)) return 16;
+    if (!CheckFpsTransitions()) return 17;
     return 0;
 }

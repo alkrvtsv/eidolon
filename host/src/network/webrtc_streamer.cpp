@@ -100,7 +100,7 @@ void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
         const auto target = rates_.Target();
         if (videoRatesCallback_) videoRatesCallback_(target);
         std::cout << "[BWE] Loss " << lossRate * 100.0f << "%, target "
-                  << target.bitrateBps / 1000 << " kbps\n";
+                  << target.bitrateBps / 1000 << " kbps, " << target.fps << " FPS\n";
     }
 }
 
@@ -190,8 +190,8 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
             const auto target = rates_.Target();
             if (videoRatesCallback_) videoRatesCallback_(target);
             std::cout << "[Host] ClientConfig " << config->width << "x" << config->height
-                      << " @" << target.fps << " Hz, max " << config->maxBitrateKbps
-                      << " kbps, target " << target.bitrateBps / 1000 << " kbps\n";
+                      << " @" << config->refreshRate << " Hz, max " << config->maxBitrateKbps
+                      << " kbps, target " << target.bitrateBps / 1000 << " kbps, " << target.fps << " FPS\n";
         }
         break;
     case MessageType::NetworkFeedback:
