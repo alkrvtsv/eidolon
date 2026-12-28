@@ -275,7 +275,6 @@ void WebRTCClient::DispatchAssembledFrame() {
         if (decoderResetCallback_) decoderResetCallback_();
     }
 
-    const uint64_t captureTsUs = (static_cast<uint64_t>(currentFrameTimestamp_) * 100) / 9;
     const bool startsGeneration = waitingForIdr || sizeChanged;
     auto& rtp = networkMetrics_.rtp;
     if (!std::is_sorted(frameArrivals_.begin(), frameArrivals_.end())) {
@@ -288,7 +287,7 @@ void WebRTCClient::DispatchAssembledFrame() {
         const auto gap = frameArrivals_[i] - frameArrivals_[i - 1];
         rtp.maxPacketGapMs = (std::max)(rtp.maxPacketGapMs, std::chrono::duration<double, std::milli>(gap).count());
     }
-    const auto result = videoCallback_(assembledFrameBuffer_, captureTsUs, networkMetrics_, startsGeneration);
+    const auto result = videoCallback_(assembledFrameBuffer_, currentFrameTimestamp_, networkMetrics_, startsGeneration);
     if (result != VideoSubmission::Queued) {
         BeginVideoRecovery(std::chrono::steady_clock::now());
         if (result == VideoSubmission::QueueFull) {

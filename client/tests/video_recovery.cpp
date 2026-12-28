@@ -38,7 +38,8 @@ struct VideoRecoveryTest {
         unsigned resets = 0;
         unsigned submissions = 0;
         client.SetDecoderResetCallback([&] { ++resets; });
-        client.SetVideoCallback([&](auto, auto, const auto&, bool starts) {
+        client.SetVideoCallback([&](auto, uint32_t rtpTimestamp, const auto&, bool starts) {
+            if (rtpTimestamp != timestamp) return Result::Rejected;
             ++submissions;
             return queue.Push(Frame{resets, starts}) ? Result::Queued : Result::QueueFull;
         });

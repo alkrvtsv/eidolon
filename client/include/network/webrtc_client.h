@@ -39,7 +39,7 @@ public:
     enum class VideoSubmission { Queued, QueueFull, Rejected };
 
     using VideoCallback =
-        std::function<VideoSubmission(std::span<const uint8_t>, uint64_t, const NetworkMetrics&, bool)>;
+        std::function<VideoSubmission(std::span<const uint8_t>, uint32_t, const NetworkMetrics&, bool)>;
 
     StreamTrace trace;
 

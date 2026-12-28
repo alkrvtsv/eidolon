@@ -22,7 +22,6 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <windows.h>
 #include "performance_log.h"
 #include "connection_log.h"
@@ -31,7 +30,7 @@
 struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     std::chrono::steady_clock::time_point queuedAt{};
-    uint64_t captureTimestampUs{0};
+    uint32_t rtpTimestamp{0};
     uint64_t assemblyIndex{0};
     uint64_t generation{0};
     bool startsGeneration{false};
@@ -386,12 +385,13 @@ int main(int argc, char* argv[]) try {
             if (logFile.is_open() && presentedAt >= recordingStart) {
                 const double intervalMs = loggedFrameIndex == 0 ? 0.0 :
                     std::chrono::duration<double, std::milli>(presentedAt - lastLoggedPresent).count();
-                const uint32_t ticks = activeTiming.rtpTimestamp - lastLoggedTiming.rtpTimestamp;
+                const double hostDelta = FrameCadence::HostIntervalMs(activeTiming.rtpTimestamp,
+                                                                      lastLoggedTiming.rtpTimestamp);
                 const bool comparable = matched && loggedFrameIndex != 0 && lastLoggedTiming.assemblyIndex != 0 &&
                     activeTiming.generation == lastLoggedTiming.generation &&
                     activeTiming.assemblyIndex > lastLoggedTiming.assemblyIndex &&
-                    ticks != 0 && ticks < 0x80000000u;
-                const double hostIntervalMs = comparable ? ticks / 90.0 : 0.0;
+                    hostDelta > 0;
+                const double hostIntervalMs = comparable ? hostDelta : 0.0;
                 const double arrivalIntervalMs = comparable ?
                     std::chrono::duration<double, std::milli>(activeTiming.arrival - lastLoggedTiming.arrival).count() : 0.0;
                 using Milliseconds = std::chrono::duration<double, std::milli>;
@@ -462,8 +462,6 @@ int main(int argc, char* argv[]) try {
     std::atomic<bool> toggleHudRequested{false};
     std::atomic<uint32_t> targetWidth{windowWidth};
     std::atomic<uint32_t> targetHeight{windowHeight};
-
-    const float targetIntervalMs = 1000.0f / static_cast<float>(screenRefreshRate > 0 ? screenRefreshRate : 60);
 
     auto signalVideo = [&]() noexcept {
         if (SetEvent(videoEvent)) return;
@@ -602,7 +600,7 @@ int main(int argc, char* argv[]) try {
                 continue;
             }
             submitted = {pkt.queuedAt, pkt.generation, pkt.assemblyIndex,
-                         static_cast<uint32_t>((pkt.captureTimestampUs * 9 + 99) / 100),
+                         pkt.rtpTimestamp,
                          pkt.networkMetrics.rtp, pkt.networkMetrics.nackTotal, pkt.networkMetrics.reorderedTotal,
                          dequeuedAt, std::chrono::duration<double, std::milli>(dequeuedAt - pkt.queuedAt).count(),
                          videoQueue.Size(), static_cast<float>(pkt.data.size() - AV_INPUT_BUFFER_PADDING_SIZE) / 1024.0f,
@@ -662,9 +660,9 @@ int main(int argc, char* argv[]) try {
 
     client.SetDecoderResetCallback(requestDecoderReset);
 
-    client.SetVideoCallback([&, lastPacketReceiveTime = std::chrono::steady_clock::time_point{},
-                             lastFrameGeneration = uint64_t{0}](std::span<const uint8_t> data, uint64_t timestampUs,
-                                 const WebRTCClient::NetworkMetrics& networkMetrics, bool startsGeneration) mutable {
+    client.SetVideoCallback([&, cadence = FrameCadence{}](
+        std::span<const uint8_t> data, uint32_t rtpTimestamp,
+        const WebRTCClient::NetworkMetrics& networkMetrics, bool startsGeneration) mutable {
         using VideoSubmission = WebRTCClient::VideoSubmission;
         const auto generation = recoveryGeneration.load(std::memory_order_acquire);
         if (data.empty() || data.size() > ProtocolLimits::VIDEO_FRAME_BYTES ||
@@ -685,19 +683,15 @@ int main(int argc, char* argv[]) try {
         pkt.queuedAt = now;
         pkt.generation = generation;
         pkt.startsGeneration = startsGeneration;
-        if (lastPacketReceiveTime != std::chrono::steady_clock::time_point{} &&
-            lastFrameGeneration == pkt.generation) {
-            pkt.frameIntervalMs = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
-            pkt.frameJitterMs = std::abs(pkt.frameIntervalMs - targetIntervalMs);
-            if (pkt.frameIntervalMs >= 300.0f) ConnectionLog::Event("arrival_gap_ms", pkt.frameIntervalMs);
-        }
-        lastPacketReceiveTime = now;
-        lastFrameGeneration = pkt.generation;
+        const auto timing = cadence.Observe(now, rtpTimestamp, generation);
+        pkt.frameIntervalMs = timing.intervalMs;
+        pkt.frameJitterMs = timing.jitterMs;
+        if (pkt.frameIntervalMs >= 300.0f) ConnectionLog::Event("arrival_gap_ms", pkt.frameIntervalMs);
         pkt.networkMetrics = networkMetrics;
         pkt.data.reserve(data.size() + AV_INPUT_BUFFER_PADDING_SIZE);
         pkt.data.assign(data.begin(), data.end());
         pkt.data.resize(data.size() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-        pkt.captureTimestampUs = timestampUs;
+        pkt.rtpTimestamp = rtpTimestamp;
         pkt.assemblyIndex = assemblyIndex;
         if (videoQueue.Push(std::move(pkt))) {
             signalVideo();
