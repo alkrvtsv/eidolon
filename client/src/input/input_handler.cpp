@@ -56,6 +56,8 @@ void InputHandler::SetMouseCaptured(bool captured) {
     }
 
     if (window_) {
+        // Let the activation click reach us only while it is used for recapture.
+        SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, captured ? "0" : "1");
         if (captured) {
             SDL_SetWindowGrab(window_, SDL_TRUE);
             SDL_SetWindowKeyboardGrab(window_, SDL_TRUE);
@@ -74,7 +76,7 @@ void InputHandler::SetMouseCaptured(bool captured) {
     }
 
     if (captured) {
-        if (!keyboardHook_) {
+        if (window_ && !keyboardHook_) {
             keyboardHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
         }
         std::cout << "[Input] Captured (Right-Ctrl or Ctrl+Alt+Z to release)" << std::endl;
@@ -274,6 +276,19 @@ static uint16_t SDLScancodeToVK(SDL_Scancode scancode) {
     }
 }
 
+void InputHandler::SendAbsolutePosition(int x, int y) {
+    if (!windowWidth_ || !windowHeight_) return;
+    const auto normalize = [](int coordinate, uint32_t extent) {
+        const auto clamped = std::clamp<int64_t>(coordinate, 0, extent);
+        return static_cast<uint16_t>(clamped * 65535 / extent);
+    };
+    MouseAbsoluteMessage msg;
+    msg.x = normalize(x, windowWidth_);
+    msg.y = normalize(y, windowHeight_);
+    msg.sequence = absoluteSequence_++;
+    SendInput(msg);
+}
+
 void InputHandler::ProcessEvent(const SDL_Event& event) {
     if (event.type == SDL_WINDOWEVENT) {
         if (event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
@@ -285,6 +300,11 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
     if (event.type == SDL_MOUSEBUTTONDOWN) {
         if (!mouseCaptured_) {
             SetMouseCaptured(true);
+            // Consume both halves of this click. Its button is never marked pressed.
+            if (hostCursorVisible_ && inputCallback_) {
+                SendAbsolutePosition(event.button.x, event.button.y);
+            }
+            return;
         }
 
         pressedMouseButtons_.insert(event.button.button);
@@ -297,7 +317,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             SendInput(msg);
         }
     } else if (event.type == SDL_MOUSEBUTTONUP) {
-        pressedMouseButtons_.erase(event.button.button);
+        if (!pressedMouseButtons_.erase(event.button.button)) return;
 
         if (inputCallback_) {
             MouseButtonMessage msg;
@@ -309,15 +329,7 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
     } else if (event.type == SDL_MOUSEMOTION) {
         if (mouseCaptured_ && inputCallback_) {
             if (hostCursorVisible_) {
-                int clampedX = std::clamp(event.motion.x, 0, static_cast<int>(windowWidth_));
-                int clampedY = std::clamp(event.motion.y, 0, static_cast<int>(windowHeight_));
-
-                MouseAbsoluteMessage msg;
-                msg.type = MessageType::InputMouseAbsolute;
-                msg.x = static_cast<uint16_t>((static_cast<uint64_t>(clampedX) * 65535) / windowWidth_);
-                msg.y = static_cast<uint16_t>((static_cast<uint64_t>(clampedY) * 65535) / windowHeight_);
-                msg.sequence = absoluteSequence_++;
-                SendInput(msg);
+                SendAbsolutePosition(event.motion.x, event.motion.y);
             } else {
                 if (event.motion.xrel != 0 || event.motion.yrel != 0) {
                     MouseRelativeMessage msg;

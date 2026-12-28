@@ -59,3 +59,8 @@ target_include_directories(rtp_reorder_test PRIVATE include ../common/include)
 
 add_executable(video_queue_test EXCLUDE_FROM_ALL tests/video_queue.cpp)
 target_include_directories(video_queue_test PRIVATE include ../common/include)
+
+add_executable(mouse_capture_test EXCLUDE_FROM_ALL tests/mouse_capture.cpp src/input/input_handler.cpp)
+target_include_directories(mouse_capture_test PRIVATE include ../common/include)
+target_link_libraries(mouse_capture_test PRIVATE
+    $<IF:$<TARGET_EXISTS:SDL2::SDL2>,SDL2::SDL2,SDL2::SDL2-static>)

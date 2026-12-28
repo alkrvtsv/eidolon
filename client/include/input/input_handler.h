@@ -39,6 +39,8 @@ public:
     void ReleaseAllKeys();
 
 private:
+    void SendAbsolutePosition(int x, int y);
+
     template <typename Message>
     void SendInput(const Message& message) {
         const auto bytes = WriteProtocolMessage(message);
