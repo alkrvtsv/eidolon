@@ -17,7 +17,7 @@ enable_testing()
 set(eidolon_tests
     signaling_reconnect_test
     desktop_frame_test video_rates_test frame_pacer_test input_watchdog_test audio_capture_test
-    stream_trace_test audio_queue_test rtp_reorder_test video_queue_test mouse_capture_test
+    stream_trace_test audio_queue_test rtp_reorder_test video_queue_test video_recovery_test mouse_capture_test
 )
 foreach(test_target IN LISTS eidolon_tests)
     add_test(NAME ${test_target} COMMAND ${test_target})

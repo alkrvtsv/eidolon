@@ -1,5 +1,34 @@
 #include "network/video_rates.h"
 
+// Baseline for comparing FPS adaptation against the current bitrate-only policy.
+// Model one feedback report every 200 ms, with no network or encoder delays.
+static bool CheckLossBurst(int lossyReports, uint32_t minimumBps, int cleanReports) {
+    using namespace std::chrono_literals;
+    VideoRateController controller;
+    VideoRateController::Clock::time_point now{};
+    controller.BeginSession(now);
+    ClientConfigMessage config;
+    config.refreshRate = 120;
+    config.maxBitrateKbps = 50'000;
+    controller.Configure(config, now);
+    auto report = [&](float loss) {
+        now += 200ms;
+        controller.OnFeedback(loss, now);
+        return controller.Target().bitrateBps;
+    };
+    constexpr uint32_t ceiling = 50'000'000;
+    for (int i = 0; i < 45; ++i) report(0);
+    if (controller.Target().bitrateBps != ceiling) return false;
+    for (int i = 0; i < lossyReports; ++i) {
+        if (report(0.10f) < minimumBps || controller.Target().fps != 120) return false;
+    }
+    if (controller.Target().bitrateBps != minimumBps) return false;
+    for (int i = 1; i < cleanReports; ++i) {
+        if (report(0) >= ceiling || controller.Target().fps != 120) return false;
+    }
+    return report(0) == ceiling && controller.Target().fps == 120;
+}
+
 int main() {
     using namespace std::chrono_literals;
     const VideoRateController::Clock::time_point start{};
@@ -38,5 +67,7 @@ int main() {
     config.refreshRate = 0;
     controller.Configure(config, start + 7s);
     if (bps() != 35'000'000 || controller.Target().fps != 60) return 13;
+    if (!CheckLossBurst(1, 42'500'000, 24)) return 15;
+    if (!CheckLossBurst(12, 8'000'000, 126)) return 16;
     return 0;
 }

@@ -81,6 +81,7 @@ public:
     bool IsConnected() const { return connected_; }
 
 private:
+    friend struct VideoRecoveryTest;
     enum class VideoInputState { Initializing, WaitingForIDR, Decoding, Stopped };
     enum class AssemblyState { Empty, Collecting, DiscardUntilMarker, RejectedTimestamp };
 
