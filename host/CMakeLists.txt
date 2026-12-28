@@ -43,3 +43,7 @@ target_include_directories(video_rates_test PRIVATE include ../common/include)
 
 add_executable(frame_pacer_test EXCLUDE_FROM_ALL tests/frame_pacer.cpp)
 target_include_directories(frame_pacer_test PRIVATE include)
+
+add_executable(input_watchdog_test EXCLUDE_FROM_ALL tests/input_watchdog.cpp src/input/windows_input_injector.cpp)
+target_include_directories(input_watchdog_test PRIVATE include)
+target_link_libraries(input_watchdog_test PRIVATE user32.lib)

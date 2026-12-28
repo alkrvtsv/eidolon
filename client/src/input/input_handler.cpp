@@ -27,7 +27,10 @@ bool InputHandler::Initialize(SDL_Window* window) {
 }
 
 void InputHandler::ReleaseAllKeys() {
-    if (!inputCallback_) return;
+    if (!inputCallback_) {
+        ForgetPressedInputs();
+        return;
+    }
 
     for (uint16_t vk : pressedKeys_) {
         KeyboardMessage msg;
@@ -142,8 +145,8 @@ LRESULT CALLBACK InputHandler::LowLevelKeyboardProc(int nCode, WPARAM wParam, LP
 
             if (isDown) {
                 instance_->pressedKeys_.insert(vk);
-            } else {
-                instance_->pressedKeys_.erase(vk);
+            } else if (!instance_->pressedKeys_.erase(vk)) {
+                return 1;
             }
 
             if (instance_->inputCallback_) {
@@ -364,9 +367,10 @@ void InputHandler::ProcessEvent(const SDL_Event& event) {
             uint16_t vk = SDLScancodeToVK(event.key.keysym.scancode);
             if (vk != 0) {
                 if (event.type == SDL_KEYDOWN) {
+                    if (event.key.repeat && !pressedKeys_.contains(vk)) return;
                     pressedKeys_.insert(vk);
-                } else {
-                    pressedKeys_.erase(vk);
+                } else if (!pressedKeys_.erase(vk)) {
+                    return;
                 }
 
                 KeyboardMessage msg;

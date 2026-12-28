@@ -16,7 +16,7 @@ WebRTCStreamer::~WebRTCStreamer() noexcept {
 }
 
 bool WebRTCStreamer::Initialize() {
-    sessionExecutor_.Start([this] { CloseSession(); });
+    sessionExecutor_.Start([this] { CloseSession(); }, [this] { CheckInputDeadline(); });
     return true;
 }
 
@@ -75,6 +75,17 @@ void WebRTCStreamer::SetPeerConnected(bool connected) {
     if (wasConnected != connected && inputResetCallback_) {
         inputResetCallback_();
     }
+}
+
+void WebRTCStreamer::CheckInputDeadline() {
+    std::lock_guard lock(inputMutex_);
+    if (inputWatchdog_.Expire(InputWatchdog::Clock::now()) && peerConnected_ &&
+        !inputStateClosed_ && inputResetCallback_) {
+        inputResetCallback_();
+        std::cerr << "[Host] Input heartbeat timed out, released controls\n";
+    }
+    // An intervening heartbeat may have moved the deadline forward.
+    if (auto due = inputWatchdog_.Deadline()) sessionExecutor_.ScheduleEarlier(*due);
 }
 
 void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
@@ -147,7 +158,8 @@ void WebRTCStreamer::HandleInputMessage(InputProtocol::Stream stream, std::span<
     if (InputProtocol::StreamFor(type) != stream) return;
 
     std::lock_guard lock(inputMutex_);
-    if (!peerConnected_ || inputStateClosed_ || !inputCallback_) return;
+    if (!peerConnected_ || inputStateClosed_ || !inputCallback_ ||
+        !inputWatchdog_.AllowsInput(InputWatchdog::Clock::now())) return;
     if (type == MessageType::InputMouseAbsolute) {
         const auto message = ReadProtocolMessage<MouseAbsoluteMessage>(bytes);
         if (!message || (lastAbsoluteInputSequence_ &&
@@ -161,8 +173,13 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
     switch (static_cast<MessageType>(bytes.front())) {
     case MessageType::ControlCommand:
         if (const auto command = ReadProtocolMessage<ControlCommandMessage>(bytes);
-            command && controlCallback_ &&
-            (command->command == ControlCommandType::RequestIDR || command->command == ControlCommandType::KeepAlive)) {
+            command && command->command == ControlCommandType::KeepAlive) {
+            std::lock_guard lock(inputMutex_);
+            if (!peerConnected_ || inputStateClosed_) break;
+            const auto now = InputWatchdog::Clock::now();
+            if (inputWatchdog_.Expire(now) && inputResetCallback_) inputResetCallback_();
+            sessionExecutor_.ScheduleEarlier(inputWatchdog_.Heartbeat(now));
+        } else if (command && command->command == ControlCommandType::RequestIDR && controlCallback_) {
             controlCallback_(command->command);
         }
         break;
@@ -203,6 +220,8 @@ void WebRTCStreamer::CloseSession() noexcept {
     if (auto session = session_.exchange(nullptr)) {
         session->Retire();
     }
+    sessionExecutor_.CancelDeadline();
+    inputWatchdog_ = {};
     inputStateClosed_ = false;
     lastAbsoluteInputSequence_.reset();
     hasRemoteDescription_ = false;

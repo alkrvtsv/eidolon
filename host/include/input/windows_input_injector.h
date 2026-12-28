@@ -7,6 +7,7 @@
 class WindowsInputInjector final : public IInputInjector {
 public:
     WindowsInputInjector();
+    explicit WindowsInputInjector(bool (&submit)(INPUT&)) : submit_(submit) {}
     ~WindowsInputInjector() noexcept override;
 
     bool Initialize() override;
@@ -18,6 +19,7 @@ public:
     void ReleaseAll() noexcept;
 
 private:
+    bool (&submit_)(INPUT&);
     std::bitset<256> pressedKeys_;
     std::bitset<6> pressedMouseButtons_;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "input/input_watchdog.h"
 #include "network/video_rates.h"
 #include "session_execution.h"
 #include "wlan_session.h"
@@ -68,6 +69,7 @@ private:
     void CreatePeerConnection(const std::string& sessionId);
     void CloseSession() noexcept;
     void SetPeerConnected(bool connected);
+    void CheckInputDeadline();
     void HandleSignalingMessage(const std::string& msg);
     void SetupDataChannels(const std::shared_ptr<SessionGate>& session);
     void HandleInputMessage(InputProtocol::Stream stream, std::span<const uint8_t> bytes);
@@ -99,6 +101,7 @@ private:
     std::vector<uint8_t> rtpPacketBuffer_;
     std::atomic<bool> peerConnected_{false};
     std::mutex inputMutex_;
+    InputWatchdog inputWatchdog_;
     bool inputStateClosed_{false};
     std::optional<uint32_t> lastAbsoluteInputSequence_;
     bool hasRemoteDescription_{false};

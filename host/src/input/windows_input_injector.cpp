@@ -20,7 +20,7 @@ bool SubmitInput(INPUT& input) {
 
 }
 
-WindowsInputInjector::WindowsInputInjector() = default;
+WindowsInputInjector::WindowsInputInjector() : submit_(SubmitInput) {}
 
 WindowsInputInjector::~WindowsInputInjector() noexcept {
     ReleaseAll();
@@ -36,7 +36,7 @@ void WindowsInputInjector::InjectMouseRelative(int32_t deltaX, int32_t deltaY) {
     input.mi.dx = deltaX;
     input.mi.dy = deltaY;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SubmitInput(input);
+    submit_(input);
 }
 
 void WindowsInputInjector::InjectMouseAbsolute(uint16_t x, uint16_t y) {
@@ -45,7 +45,7 @@ void WindowsInputInjector::InjectMouseAbsolute(uint16_t x, uint16_t y) {
     input.mi.dx = static_cast<LONG>(x);
     input.mi.dy = static_cast<LONG>(y);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-    SubmitInput(input);
+    submit_(input);
 }
 
 void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
@@ -74,7 +74,7 @@ void WindowsInputInjector::InjectMouseButton(uint8_t button, bool pressed) {
         return;
     }
 
-    if (SubmitInput(input)) {
+    if (submit_(input)) {
         pressedMouseButtons_[button] = pressed;
     }
 }
@@ -90,14 +90,14 @@ void WindowsInputInjector::InjectMouseWheel(int32_t deltaX, int32_t deltaY) {
         input.type = INPUT_MOUSE;
         input.mi.dwFlags = MOUSEEVENTF_WHEEL;
         input.mi.mouseData = static_cast<DWORD>(deltaY * WHEEL_DELTA);
-        SubmitInput(input);
+        submit_(input);
     }
     if (deltaX != 0) {
         INPUT input = {};
         input.type = INPUT_MOUSE;
         input.mi.dwFlags = MOUSEEVENTF_HWHEEL;
         input.mi.mouseData = static_cast<DWORD>(deltaX * WHEEL_DELTA);
-        SubmitInput(input);
+        submit_(input);
     }
 }
 
@@ -118,7 +118,7 @@ void WindowsInputInjector::InjectKeyboard(uint16_t vkCode, bool pressed) {
         input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     }
 
-    if (SubmitInput(input)) {
+    if (submit_(input)) {
         pressedKeys_[vkCode] = pressed;
     }
 }

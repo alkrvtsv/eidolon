@@ -52,6 +52,8 @@ public:
     void ProcessSignalingMessage(const std::string& msg);
     void OnSignalingDisconnected();
     void SendInputData(const uint8_t* data, size_t size);
+    void SendInputHeartbeat();
+    bool TakeInputReset() { return resetInput_.exchange(false, std::memory_order_relaxed); }
     void SendClientConfig(const ClientConfigMessage& config);
 
     void SetSignalingSender(std::function<void(const std::string&)> callback) {
@@ -121,6 +123,7 @@ private:
     SessionExecutor sessionExecutor_;
     std::atomic<std::shared_ptr<SessionGate>> session_;
     std::atomic<bool> connected_{false};
+    std::atomic<bool> resetInput_{false};
     bool hasRemoteDescription_{false};
     bool restartRequested_{false};
     std::string signalingSessionId_;

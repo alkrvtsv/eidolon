@@ -717,8 +717,19 @@ int main(int argc, char* argv[]) try {
     };
     bool running = true;
     SDL_Event event;
+    auto nextHeartbeat = std::chrono::steady_clock::now();
 
     while (running && !renderFailed.load(std::memory_order_relaxed)) {
+        // Tie liveness to the thread that processes key-up and button-up events.
+        const auto inputTime = std::chrono::steady_clock::now();
+        if (client.TakeInputReset()) {
+            inputHandler.ForgetPressedInputs();
+            nextHeartbeat = inputTime;
+        }
+        if (inputTime >= nextHeartbeat) {
+            client.SendInputHeartbeat();
+            nextHeartbeat = inputTime + std::chrono::milliseconds(250);
+        }
         while (!renderFailed.load(std::memory_order_relaxed) && SDL_PollEvent(&event)) {
             if (event.type == cursorShapeEventId) {
                 auto eventData = cursorShapes.Take(event.user.data1);

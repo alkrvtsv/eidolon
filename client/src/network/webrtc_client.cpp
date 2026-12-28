@@ -128,7 +128,9 @@ void WebRTCClient::RecreatePeerConnection() {
 
     pc_->onStateChange(sessionExecutor_.Bind(session, [this](rtc::PeerConnection::State state) {
         std::cout << "[WebRTC Client] State: " << state << std::endl;
-        connected_ = (state == rtc::PeerConnection::State::Connected);
+        const bool connected = state == rtc::PeerConnection::State::Connected;
+        if (connected_.load() != connected) resetInput_.store(true);
+        connected_.store(connected);
         if (connected_) wlan_.Start(*pc_);
         else wlan_.Stop();
 
@@ -419,6 +421,7 @@ void WebRTCClient::CloseSession() noexcept {
     if (session) session->Retire();
     // All audio callbacks from this session have finished.
     if (session && audioResetCallback_) audioResetCallback_();
+    if (session) resetInput_.store(true);
     sessionExecutor_.CancelDeadline();
     {
         std::lock_guard lock(idrRequestMutex_);
@@ -531,9 +534,20 @@ void WebRTCClient::HandleSignalingMessage(const std::string& msg) {
     }
 }
 
+void WebRTCClient::SendInputHeartbeat() {
+    SessionGate::Operation operation(session_.load());
+    if (!operation || !connected_) return;
+    auto channel = controlChannel_.load();
+    if (!channel || !channel->isOpen() || channel->bufferedAmount() != 0) return;
+    ControlCommandMessage heartbeat;
+    heartbeat.command = ControlCommandType::KeepAlive;
+    const auto bytes = WriteProtocolMessage(heartbeat);
+    TrySendRtc(*channel, rtc::binary(bytes.begin(), bytes.end()), "Send input heartbeat");
+}
+
 void WebRTCClient::SendInputData(const uint8_t* data, size_t size) {
     SessionGate::Operation operation(session_.load());
-    if (!operation || !data || size == 0) return;
+    if (!operation || !connected_ || resetInput_.load() || !data || size == 0) return;
     const auto stream = InputProtocol::StreamFor(static_cast<MessageType>(data[0]));
     if (!stream) return;
     const bool state = *stream == InputProtocol::Stream::State;

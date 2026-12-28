@@ -37,6 +37,10 @@ public:
     bool IsMouseCaptured() const { return mouseCaptured_; }
 
     void ReleaseAllKeys();
+    void ForgetPressedInputs() noexcept {
+        pressedKeys_.clear();
+        pressedMouseButtons_.clear();
+    }
 
 private:
     void SendAbsolutePosition(int x, int y);
