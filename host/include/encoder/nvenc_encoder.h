@@ -26,6 +26,8 @@ public:
     EncodeResult EncodeLastValidSlot(bool forceIDR) override;
 
     void SetBitrate(uint32_t bitrateBps) override;
+    // Called between frames on the encoding thread. Supersedes any queued bitrate.
+    bool TryReconfigureRates(const EncoderConfig& next);
 
     struct FrameTimings {
         double gpuWaitMs{0};
@@ -44,6 +46,7 @@ public:
     uint32_t GetHeight() const override { return config_.height; }
 
 private:
+    friend struct NvencRatesTest;
     static constexpr int kSlotCount = 3;
 
     struct ResourceSlot {

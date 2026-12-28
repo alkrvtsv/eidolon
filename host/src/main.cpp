@@ -40,6 +40,9 @@ struct HostFrameSample {
     double sendMs{0};
     uint32_t targetBps{};
     uint32_t configuredBps{};
+    uint32_t targetFps{};
+    const char* fpsSwitch{};
+    double fpsSwitchMs{};
     uint64_t audioEncoded{};
     WebRTCStreamer::FeedbackSample feedback{};
     size_t frameBytes{0};
@@ -73,7 +76,8 @@ void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue, bool freshLo
             file << "rtp_timestamp,capture_interval_ms,convert_ms,gpu_wait_ms,encode_picture_ms,lock_bitstream_ms,"
                     "frame_bytes,rtp_packets,send_ms,send_interval_ms,idr,repeat_frame,log_drops_total";
             if (freshLog) file << ",first_send_seq,first_send_interval_ms,packet_send_span_ms,"
-                                  "target_bps,nvenc_bps,feedback_total,feedback_loss_pct,audio_encoded_total,first_send_us";
+                                  "target_bps,nvenc_bps,feedback_total,feedback_loss_pct,audio_encoded_total,first_send_us,"
+                                  "target_fps,fps_switch,fps_switch_ms";
             file << '\n';
         }
         file << std::fixed << std::setprecision(4);
@@ -105,7 +109,10 @@ void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue, bool freshLo
                          << VideoMilliseconds(sample.sentAt - first).count() << ','
                          << sample.targetBps << ',' << sample.configuredBps << ',' << sample.feedback.count << ',' << sample.feedback.lossPct
                          << ',' << sample.audioEncoded << ','
-                         << std::chrono::duration_cast<std::chrono::microseconds>(first - origin).count();
+                         << std::chrono::duration_cast<std::chrono::microseconds>(first - origin).count()
+                         << ',' << sample.targetFps << ',';
+                    if (sample.fpsSwitch) file << sample.fpsSwitch << ',' << sample.fpsSwitchMs;
+                    else file << ',';
                     lastFirstSend = first;
                 }
                 file << '\n';
@@ -359,6 +366,7 @@ int main(int argc, char* argv[]) {
                 logging.load(std::memory_order_relaxed)) {
                 sample.targetBps = encConfig.bitRate;
                 sample.configuredBps = encoder.ConfiguredBitrate();
+                sample.targetFps = encConfig.frameRateNum;
                 sample.feedback = streamer.LatestFeedback();
                 sample.audioEncoded = audioEncoded.load(std::memory_order_relaxed);
                 sample.capturedAt = now;
@@ -368,6 +376,7 @@ int main(int argc, char* argv[]) {
                 sample.repeat = repeatFrame;
                 sample.droppedSamples = droppedSamples;
                 if (!samples.Push(sample)) ++droppedSamples;
+                else sample.fpsSwitch = nullptr;
             }
             if (result.status == EncodeStatus::Fatal) {
                 std::cerr << "[Host ERROR] NVENC session failed while encoding video\n";
@@ -414,6 +423,7 @@ int main(int argc, char* argv[]) {
                     encConfig.height = capturer.GetHeight();
                     ConfigureEncoderRates(encConfig, desiredVideoRates.load(std::memory_order_relaxed));
                     if (!restartVideoPipeline()) return false;
+                    sample.fpsSwitch = nullptr;
                     std::cout << "[Host] Desktop restored: " << encConfig.width << "x" << encConfig.height << '\n';
                     return true;
                 }
@@ -523,17 +533,28 @@ int main(int argc, char* argv[]) {
             
             const auto rates = desiredVideoRates.load(std::memory_order_relaxed);
             if (rates.fps != encConfig.frameRateNum) {
+                const auto started = VideoClock::now();
+                const auto previousFps = encConfig.frameRateNum;
                 ConfigureEncoderRates(encConfig, rates);
                 pacer = {};
-                std::cout << "[Host] IDR-only video pipeline: " << rates.fps << " FPS, "
-                          << (rates.bitrateBps / 1'000'000) << " Mbps" << std::endl;
-
-                if (!restartVideoPipeline()) return -1;
-                // Only FPS changed: same D3D device, NV12 format and dimensions.
-                desktop.RestoreAfterRestart(encoder.GetNextInputTexture(),
-                    [&](const auto& dst, const auto& src) {
-                        capturer.GetContext()->CopyResource(dst.Get(), src.Get());
-                    });
+                const bool live = encoder.TryReconfigureRates(encConfig);
+                if (live) {
+                    // The pending surface and last encoded slot are still valid.
+                    forceIDR = true;
+                    nextIdrAttempt = {};
+                } else {
+                    if (!restartVideoPipeline()) return -1;
+                    desktop.RestoreAfterRestart(encoder.GetNextInputTexture(),
+                        [&](const auto& dst, const auto& src) {
+                            capturer.GetContext()->CopyResource(dst.Get(), src.Get());
+                        });
+                }
+                const auto elapsedMs = VideoMilliseconds(VideoClock::now() - started).count();
+                sample.fpsSwitch = live ? "live" : "restart";
+                sample.fpsSwitchMs = elapsedMs;
+                std::cout << "[Host] FPS " << previousFps << " -> " << rates.fps
+                          << " mode=" << sample.fpsSwitch
+                          << " switch_ms=" << elapsedMs << " target_bps=" << rates.bitrateBps << '\n';
             } else if (rates.bitrateBps != encConfig.bitRate) {
                 ConfigureEncoderRates(encConfig, rates);
                 encoder.SetBitrate(rates.bitrateBps);

@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <chrono>
 #include <iostream>
-#include <cstring>
 #include <utility>
 
 namespace {
@@ -348,37 +347,46 @@ void NVENCEncoder::DrainPendingCommands() {
 }
 
 void NVENCEncoder::ApplyBitrateChange(uint32_t bitrateBps) {
-    if (!encoder_ || !nvApi_) {
-        return;
-    }
-
-    if (bitrateBps == currentBitrate_) {
-        return;
-    }
-
-    NV_ENC_RECONFIGURE_PARAMS reconfigParams = {};
-    reconfigParams.version = NV_ENC_RECONFIGURE_PARAMS_VER;
-    reconfigParams.reInitEncodeParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
-
-    std::memcpy(&reconfigParams.reInitEncodeParams, &initParams_, sizeof(NV_ENC_INITIALIZE_PARAMS));
-
-    uint32_t fps = config_.frameRateNum ? (config_.frameRateNum / (config_.frameRateDen ? config_.frameRateDen : 1)) : 60;
-    if (fps == 0) fps = 60;
-
-    auto updatedConfig = encodeConfig_;
-    updatedConfig.rcParams.averageBitRate = bitrateBps;
-    updatedConfig.rcParams.maxBitRate = bitrateBps;
-    updatedConfig.rcParams.vbvBufferSize = (bitrateBps / fps) * 2;
-    updatedConfig.rcParams.vbvInitialDelay = updatedConfig.rcParams.vbvBufferSize;
-
-    reconfigParams.reInitEncodeParams.encodeConfig = &updatedConfig;
-
-    NVENCSTATUS status = nvApi_->nvEncReconfigureEncoder(encoder_, &reconfigParams);
-    if (CheckNvencStatus("nvEncReconfigureEncoder", status)) {
-        encodeConfig_ = updatedConfig;
-        currentBitrate_ = bitrateBps;
+    if (bitrateBps == currentBitrate_ || !config_.frameRateDen) return;
+    const auto fps = config_.frameRateNum / config_.frameRateDen;
+    if (!fps) return;
+    auto next = config_;
+    next.bitRate = next.maxBitRate = bitrateBps;
+    next.vbvBufferSize = (bitrateBps / fps) * 2;
+    if (TryReconfigureRates(next)) {
         std::cout << "[NVENC] Dynamically reconfigured Bitrate to: " << (bitrateBps / 1000) << " kbps" << std::endl;
     }
+}
+
+bool NVENCEncoder::TryReconfigureRates(const EncoderConfig& next) {
+    if (!initialized_ || failed_ || !encoder_ || !nvApi_ || !nvApi_->nvEncReconfigureEncoder ||
+        !next.frameRateNum || !next.frameRateDen || !next.bitRate ||
+        next.width != config_.width || next.height != config_.height) return false;
+
+    auto updated = encodeConfig_;
+    updated.rcParams.averageBitRate = next.bitRate;
+    updated.rcParams.maxBitRate = next.maxBitRate;
+    updated.rcParams.vbvBufferSize = next.vbvBufferSize;
+    updated.rcParams.vbvInitialDelay = next.vbvBufferSize;
+    NV_ENC_RECONFIGURE_PARAMS request{};
+    request.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    request.reInitEncodeParams = initParams_;
+    request.reInitEncodeParams.frameRateNum = next.frameRateNum;
+    request.reInitEncodeParams.frameRateDen = next.frameRateDen;
+    request.reInitEncodeParams.encodeConfig = &updated;
+    if (!CheckNvencStatus("nvEncReconfigureEncoder", nvApi_->nvEncReconfigureEncoder(encoder_, &request))) {
+        return false;
+    }
+
+    // Keep initParams_.encodeConfig pointing at the session-owned storage.
+    encodeConfig_ = updated;
+    initParams_.frameRateNum = config_.frameRateNum = next.frameRateNum;
+    initParams_.frameRateDen = config_.frameRateDen = next.frameRateDen;
+    currentBitrate_ = config_.bitRate = next.bitRate;
+    config_.maxBitRate = next.maxBitRate;
+    config_.vbvBufferSize = next.vbvBufferSize;
+    pendingBitrate_ = 0;
+    return true;
 }
 
 bool NVENCEncoder::LockOutput(ResourceSlot& slot, NV_ENC_LOCK_BITSTREAM& output) noexcept {

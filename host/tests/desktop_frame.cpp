@@ -17,6 +17,8 @@ int main() {
     if (frame.Select(100ms, 8333us, false) != Action::Repeat) return 5;
 
     // No new DXGI frame after the client changes the encoder from 60 to 120 FPS.
+    if (frame.Select(2ms, 8333us, true) != Action::Repeat) return 12;
+    // If live reconfiguration failed, the new slot needs a copy instead.
     auto copy = [](int* dst, int* src) { *dst = *src; };
     frame.RestoreAfterRestart(&restarted, copy);
     if (restarted != early || frame.Select(2ms, 8333us, true) != Action::Encode) return 6;

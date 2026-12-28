@@ -41,6 +41,9 @@ target_include_directories(desktop_frame_test PRIVATE include)
 add_executable(video_rates_test EXCLUDE_FROM_ALL tests/video_rates.cpp)
 target_include_directories(video_rates_test PRIVATE include ../common/include)
 
+add_executable(nvenc_rates_test EXCLUDE_FROM_ALL tests/nvenc_rates.cpp src/encoder/nvenc_encoder.cpp)
+target_include_directories(nvenc_rates_test PRIVATE include ../third_party/nvenc/include)
+
 add_executable(frame_pacer_test EXCLUDE_FROM_ALL tests/frame_pacer.cpp)
 target_include_directories(frame_pacer_test PRIVATE include)
 
