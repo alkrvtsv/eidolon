@@ -38,3 +38,6 @@ target_link_libraries(eidolon_host PRIVATE
 
 add_executable(desktop_frame_test EXCLUDE_FROM_ALL tests/desktop_frame.cpp)
 target_include_directories(desktop_frame_test PRIVATE include)
+
+add_executable(video_rates_test EXCLUDE_FROM_ALL tests/video_rates.cpp)
+target_include_directories(video_rates_test PRIVATE include ../common/include)

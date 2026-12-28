@@ -9,7 +9,6 @@
 
 WebRTCStreamer::WebRTCStreamer() {
     rtpPacketBuffer_.resize(ProtocolLimits::RTP_HEADER_BYTES + ProtocolLimits::RTP_PAYLOAD_BYTES);
-    lastBitrateIncreaseTime_ = std::chrono::steady_clock::now();
 }
 
 WebRTCStreamer::~WebRTCStreamer() noexcept {
@@ -24,6 +23,8 @@ bool WebRTCStreamer::Initialize() {
 
 void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
     CloseSession();
+    rates_.BeginSession(VideoRateController::Clock::now());
+    if (videoRatesCallback_) videoRatesCallback_(rates_.Target());
     signalingSessionId_ = sessionId;
     auto session = std::make_shared<SessionGate>();
 
@@ -85,32 +86,11 @@ void WebRTCStreamer::OnNetworkFeedback(const NetworkFeedbackMessage& fb) {
     auto now = std::chrono::steady_clock::now();
 
     feedback_.store({LatestFeedback().count + 1, lossRate * 100.0f}, std::memory_order_relaxed);
-    if (lossRate > 0.05f) {
-        uint32_t newBitrate = static_cast<uint32_t>(currentBitrateBps_ * 0.85f);
-        newBitrate = std::clamp(newBitrate, (std::min)(kMinBitrateBps, maxBitrateBps_), maxBitrateBps_);
-
-        if (newBitrate != currentBitrateBps_) {
-            currentBitrateBps_ = newBitrate;
-            lastBitrateIncreaseTime_ = now;
-            std::cout << "[BWE] Congestion detected (Loss: " << static_cast<int>(lossRate * 100.0f)
-                      << "%). Reduced Bitrate to: " << (currentBitrateBps_ / 1000) << " kbps" << std::endl;
-            if (bitrateChangeCallback_) {
-                bitrateChangeCallback_(currentBitrateBps_);
-            }
-        }
-    } else if (lossRate == 0.0f && currentBitrateBps_ < maxBitrateBps_) {
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastBitrateIncreaseTime_).count() >= 500) {
-            uint32_t newBitrate = (std::min)(currentBitrateBps_ + 1'000'000, maxBitrateBps_);
-            if (newBitrate != currentBitrateBps_) {
-                currentBitrateBps_ = newBitrate;
-                lastBitrateIncreaseTime_ = now;
-                std::cout << "[BWE] Channel stable. Increased Bitrate to: "
-                          << (currentBitrateBps_ / 1000) << " kbps" << std::endl;
-                if (bitrateChangeCallback_) {
-                    bitrateChangeCallback_(currentBitrateBps_);
-                }
-            }
-        }
+    if (rates_.OnFeedback(lossRate, now)) {
+        const auto target = rates_.Target();
+        if (videoRatesCallback_) videoRatesCallback_(target);
+        std::cout << "[BWE] Loss " << lossRate * 100.0f << "%, target "
+                  << target.bitrateBps / 1000 << " kbps\n";
     }
 }
 
@@ -190,15 +170,12 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
     case MessageType::ClientConfig:
         if (const auto config = ReadProtocolMessage<ClientConfigMessage>(bytes);
             config && config->width > 0 && config->height > 0 && config->maxBitrateKbps <= ProtocolLimits::MAX_BITRATE_KBPS) {
-            if (config->maxBitrateKbps > 0) {
-                maxBitrateBps_ = config->maxBitrateKbps * 1000;
-                currentBitrateBps_ = (std::min)(currentBitrateBps_, maxBitrateBps_);
-                // Apply the ceiling even if the controller is already at it.
-                if (bitrateChangeCallback_) bitrateChangeCallback_(currentBitrateBps_);
-            }
-            if (clientConfigCallback_) {
-                clientConfigCallback_(*config);
-            }
+            rates_.Configure(*config, VideoRateController::Clock::now());
+            const auto target = rates_.Target();
+            if (videoRatesCallback_) videoRatesCallback_(target);
+            std::cout << "[Host] ClientConfig " << config->width << "x" << config->height
+                      << " @" << target.fps << " Hz, max " << config->maxBitrateKbps
+                      << " kbps, target " << target.bitrateBps / 1000 << " kbps\n";
         }
         break;
     case MessageType::NetworkFeedback:

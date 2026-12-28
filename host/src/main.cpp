@@ -17,7 +17,6 @@
 #include <thread>
 #include <atomic>
 #include <chrono>
-#include <algorithm>
 #include <windows.h>
 #include <mmsystem.h>
 #include "performance_log.h"
@@ -123,11 +122,6 @@ void WriteHostSamples(std::stop_token stop, HostSampleQueue& queue, bool freshLo
         std::cerr << "[Host] CSV logging stopped: " << error.what() << '\n';
     }
 }
-
-struct VideoRates {
-    uint32_t fps{60};
-    uint32_t bitrateBps{35'000'000};
-};
 
 void ConfigureEncoderRates(EncoderConfig& config, VideoRates rates) {
     config.frameRateNum = rates.fps;
@@ -268,21 +262,7 @@ int main(int argc, char* argv[]) {
             }
         });
 
-        streamer.SetClientConfigCallback([&](const ClientConfigMessage& cfg) {
-            std::cout << "[Host] Received ClientConfig Handshake: " << cfg.width << "x" << cfg.height
-                      << " @" << cfg.refreshRate << "Hz, Max Bitrate: " << cfg.maxBitrateKbps << " kbps" << std::endl;
-
-            uint32_t targetFps = (cfg.refreshRate > 0) ? cfg.refreshRate : 60;
-            targetFps = std::clamp(targetFps, 30u, 144u);
-
-            auto rates = desiredVideoRates.load(std::memory_order_relaxed);
-            rates.fps = targetFps;
-            desiredVideoRates.store(rates, std::memory_order_relaxed);
-        });
-
-        streamer.SetBitrateChangeCallback([&](uint32_t newBitrate) {
-            auto rates = desiredVideoRates.load(std::memory_order_relaxed);
-            rates.bitrateBps = newBitrate;
+        streamer.SetVideoRatesCallback([&](VideoRates rates) {
             desiredVideoRates.store(rates, std::memory_order_relaxed);
         });
 

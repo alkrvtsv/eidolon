@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.h"
+#include "network/video_rates.h"
 #include "session_execution.h"
 #include "wlan_session.h"
 #include <rtc/rtc.hpp>
@@ -57,11 +58,8 @@ public:
     void SetControlCallback(std::function<void(ControlCommandType)> callback) {
         controlCallback_ = std::move(callback);
     }
-    void SetClientConfigCallback(std::function<void(const ClientConfigMessage&)> callback) {
-        clientConfigCallback_ = std::move(callback);
-    }
-    void SetBitrateChangeCallback(std::function<void(uint32_t)> callback) {
-        bitrateChangeCallback_ = std::move(callback);
+    void SetVideoRatesCallback(std::function<void(VideoRates)> callback) {
+        videoRatesCallback_ = std::move(callback);
     }
 
     bool IsPeerConnected() const { return peerConnected_; }
@@ -112,15 +110,11 @@ private:
     uint32_t rtpSsrc_{0x12345678};
 
     std::atomic<FeedbackSample> feedback_{};
-    uint32_t currentBitrateBps_{20'000'000};
-    uint32_t maxBitrateBps_{35'000'000};
-    static constexpr uint32_t kMinBitrateBps = 8'000'000;
-    std::chrono::steady_clock::time_point lastBitrateIncreaseTime_;
+    VideoRateController rates_;
 
     std::function<void(const std::string&)> signalingSend_;
     std::function<void(const uint8_t* data, size_t size)> inputCallback_;
     std::function<void()> inputResetCallback_;
     std::function<void(ControlCommandType)> controlCallback_;
-    std::function<void(const ClientConfigMessage&)> clientConfigCallback_;
-    std::function<void(uint32_t)> bitrateChangeCallback_;
+    std::function<void(VideoRates)> videoRatesCallback_;
 };
