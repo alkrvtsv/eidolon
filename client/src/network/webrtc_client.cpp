@@ -1,4 +1,5 @@
 #include "network/webrtc_client.h"
+#include "connection_log.h"
 #include "rtc_send.h"
 #include "signaling_message.h"
 #include <algorithm>
@@ -127,6 +128,7 @@ void WebRTCClient::RecreatePeerConnection() {
     }));
 
     pc_->onStateChange(sessionExecutor_.Bind(session, [this](rtc::PeerConnection::State state) {
+        ConnectionLog::Event("peer_state", state);
         std::cout << "[WebRTC Client] State: " << state << std::endl;
         const bool connected = state == rtc::PeerConnection::State::Connected;
         if (connected_.load() != connected) resetInput_.store(true);

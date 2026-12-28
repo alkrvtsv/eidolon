@@ -1,7 +1,10 @@
 import json
+import tempfile
 import unittest
+from contextlib import chdir
+from pathlib import Path
 
-from signaling.main import PROTOCOL_VERSION, STREAM_PROFILE, Signaling
+from signaling.main import PROTOCOL_VERSION, STREAM_PROFILE, Signaling, enable_connection_log, events
 
 
 class Peer:
@@ -41,6 +44,24 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(duplicate.messages, [])
         for peer in original.values():
             self.assertEqual(len(peer.messages), 1)
+
+    async def test_connection_log_excludes_session_and_payloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with chdir(directory):
+                handler = enable_connection_log()
+            self.assertIsNotNone(handler)
+            try:
+                await self.server.route("host", dict(self.request, type="offer", sdp="private_sdp"))
+                await self.server.route("client", dict(self.request, type="ice_candidate",
+                                                       candidate="private_address", sdpMid="private_mid"))
+                text = Path(handler.baseFilename).read_text(encoding="utf-8")
+                self.assertIn("forwarded host offer", text)
+                self.assertIn("forwarded client ice_candidate", text)
+                self.assertNotIn(self.server.session_id, text)
+                self.assertNotIn("private_", text)
+            finally:
+                events.removeHandler(handler)
+                handler.close()
 
     async def test_rejoin_after_previous_connection_closed(self):
         await self.server.end_session()

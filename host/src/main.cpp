@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include "performance_log.h"
+#include "connection_log.h"
 #include "wlan_trace.h"
 #include <string_view>
 
@@ -182,6 +183,9 @@ private:
 
 int main(int argc, char* argv[]) {
     try {
+        const bool freshLog = argc > 1 && std::string_view(argv[1]) == "--record";
+        if (freshLog && !ConnectionLog::Start()) std::cerr << "[Host] Cannot open connection log\n";
+        ConnectionLog::Event("host_start");
         rtc::InitLogger(rtc::LogLevel::Warning);
 
         HostRuntime runtime;
@@ -195,6 +199,7 @@ int main(int argc, char* argv[]) {
         std::cout << "[Host] Initializing DXGI Capturer..." << std::endl;
         DXGICapturer capturer;
         if (const HRESULT status = capturer.Initialize(); FAILED(status)) {
+            ConnectionLog::Event("capture_failed", status);
             std::cerr << "[Host ERROR] DXGI capture initialization failed: " << status << '\n';
             return -1;
         }
@@ -202,6 +207,7 @@ int main(int argc, char* argv[]) {
 
         D3D11VideoProcessorConverter converter;
         if (!converter.Initialize(capturer.GetDevice(), capturer.GetContext(), capturer.GetWidth(), capturer.GetHeight())) {
+            ConnectionLog::Event("converter_failed");
             std::cerr << "[Host ERROR] Converter failed!" << std::endl;
             return -1;
         }
@@ -215,6 +221,7 @@ int main(int argc, char* argv[]) {
 
         NVENCEncoder encoder(stopRequested);
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
+            ConnectionLog::Event("nvenc_failed");
             std::cerr << "[Host ERROR] NVENC Init failed!" << std::endl;
             return -1;
         }
@@ -232,6 +239,7 @@ int main(int argc, char* argv[]) {
 
         WebRTCStreamer streamer;
         if (!streamer.Initialize()) {
+            ConnectionLog::Event("webrtc_init_failed");
             std::cerr << "[Host ERROR] WebRTC Init failed!" << std::endl;
             return -1;
         }
@@ -307,7 +315,6 @@ int main(int argc, char* argv[]) {
         std::atomic<uint64_t> lastSendTimestampMs{0};
         std::atomic<uint64_t> sendFailsCount{0};
         bool recoveryFrameSubmitted = false;
-        const bool freshLog = argc > 1 && std::string_view(argv[1]) == "--record";
         HostSampleQueue samples;
         HostFrameSample sample;
         uint64_t droppedSamples = 0;
@@ -502,6 +509,7 @@ int main(int argc, char* argv[]) {
             audioCapturer.Stop();
         };
         const std::unique_ptr<WebRTCStreamer, decltype(stopNetwork)> networkScope(&streamer, stopNetwork);
+        ConnectionLog::Event("host_ready");
         signaling.Connect();
         if (!audioCapturer.Start()) {
             std::cerr << "[Host WARNING] Audio capture did not start\n";
@@ -612,6 +620,7 @@ int main(int argc, char* argv[]) {
         }
 
     } catch (const std::exception& e) {
+        ConnectionLog::Event("host_fatal");
         std::cerr << "[Host FATAL] Exception: " << e.what() << std::endl;
         return -1;
     } catch (...) {

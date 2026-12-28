@@ -1,5 +1,6 @@
 #include "network/webrtc_streamer.h"
 #include "rtc_send.h"
+#include "connection_log.h"
 #include "signaling_message.h"
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
     CloseSession();
     rates_.BeginSession(VideoRateController::Clock::now());
     if (videoRatesCallback_) videoRatesCallback_(rates_.Target());
+    ConnectionLog::Event("session_start");
     signalingSessionId_ = sessionId;
     auto session = std::make_shared<SessionGate>();
 
@@ -36,6 +38,7 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
     pc_->onLocalDescription(sessionExecutor_.Bind(session, [this](rtc::Description desc) {
         std::cout << "[WebRTC Host] Local Description (" << desc.typeString() << ") -> Signaling" << std::endl;
         if (signalingSend_) {
+            ConnectionLog::Event("local_description");
             auto msg = MakeSessionMessage(desc.typeString(), signalingSessionId_);
             msg["sdp"] = std::string(desc);
             signalingSend_(msg.dump());
@@ -51,7 +54,11 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
         }
     }));
 
+    pc_->onIceStateChange(sessionExecutor_.Bind(session, [](rtc::PeerConnection::IceState state) {
+        ConnectionLog::Event("ice_state", state);
+    }));
     pc_->onStateChange(sessionExecutor_.Bind(session, [this](rtc::PeerConnection::State state) {
+        ConnectionLog::Event("peer_state", state);
         std::cout << "[WebRTC Host] State: " << state << std::endl;
         SetPeerConnected(state == rtc::PeerConnection::State::Connected);
         if (peerConnected_ && controlCallback_) {
@@ -65,6 +72,7 @@ void WebRTCStreamer::CreatePeerConnection(const std::string& sessionId) {
     media.addH265Codec(96);
     media.addSSRC(rtpSsrc_, "video-stream");
     videoTrack_ = pc_->addTrack(media);
+    videoTrack_->onOpen(sessionExecutor_.Bind(session, [] { ConnectionLog::Event("video_track_open"); }));
 
     SetupDataChannels(session);
 }
@@ -140,6 +148,7 @@ void WebRTCStreamer::SetupDataChannels(const std::shared_ptr<SessionGate>& sessi
     rtc::DataChannelInit controlInit;
     controlInit.reliability.unordered = false;
     controlChannel_ = pc_->createDataChannel("control", controlInit);
+    controlChannel_->onOpen(sessionExecutor_.Bind(session, [] { ConnectionLog::Event("control_open"); }));
 
     auto dispatchControl = sessionExecutor_.Bind(session, [this](const rtc::binary& bytes) {
         HandleControlMessage({reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()});
@@ -186,6 +195,7 @@ void WebRTCStreamer::HandleControlMessage(std::span<const uint8_t> bytes) {
     case MessageType::ClientConfig:
         if (const auto config = ReadProtocolMessage<ClientConfigMessage>(bytes);
             config && config->width > 0 && config->height > 0 && config->maxBitrateKbps <= ProtocolLimits::MAX_BITRATE_KBPS) {
+            ConnectionLog::Event("client_config");
             rates_.Configure(*config, VideoRateController::Clock::now());
             const auto target = rates_.Target();
             if (videoRatesCallback_) videoRatesCallback_(target);
@@ -219,6 +229,8 @@ void WebRTCStreamer::CloseSession() noexcept {
     wlan_.Stop();
     if (auto session = session_.exchange(nullptr)) {
         session->Retire();
+        ConnectionLog::Event("session_closed");
+        loggedVideoAttempt_ = loggedVideoSubmission_ = false;
     }
     sessionExecutor_.CancelDeadline();
     inputWatchdog_ = {};
@@ -255,6 +267,7 @@ void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
         if (!type) return;
 
         if (*type == "protocol_error") {
+            ConnectionLog::Event("protocol_rejected");
             std::cerr << "[WebRTC Host] Signaling rejected the protocol version or stream profile" << std::endl;
             CloseSession();
             return;
@@ -286,6 +299,7 @@ void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
         } else if (*type == "end_session") {
             CloseSession();
         } else if (*type == "answer" && pc_ && !hasRemoteDescription_) {
+            ConnectionLog::Event("answer_received");
             const auto* sdp = FindSignalingString(data, "sdp");
             if (!sdp || sdp->empty()) return;
             rtc::Description answer(*sdp, *type);
@@ -293,6 +307,7 @@ void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
             std::cout << "[WebRTC Host] Setting remote Answer" << std::endl;
             pc_->setRemoteDescription(std::move(answer));
             hasRemoteDescription_ = true;
+            ConnectionLog::Event("answer_applied");
             ApplyPendingIceCandidates(*pc_, pendingCandidates_);
         } else if (*type == "ice_candidate" && pc_) {
             const auto* value = FindSignalingString(data, "candidate");
@@ -307,6 +322,7 @@ void WebRTCStreamer::HandleSignalingMessage(const std::string& msg) {
             }
         }
     } catch (const std::exception& e) {
+        ConnectionLog::Event("signaling_error");
         std::cerr << "[WebRTC Host] Signaling Error: " << e.what() << std::endl;
     }
 }
@@ -358,7 +374,12 @@ bool WebRTCStreamer::SendRtpPacket(const uint8_t* payload, size_t payloadSize, b
 WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* data, size_t size,
                                                                uint64_t captureTimestampUs) {
     SessionGate::Operation operation(session_.load());
-    if (!operation || !peerConnected_ || !videoTrack_ || !videoTrack_->isOpen() || !data || size == 0) {
+    if (!operation || !peerConnected_) return {};
+    if (!loggedVideoAttempt_) {
+        loggedVideoAttempt_ = true;
+        ConnectionLog::Event("first_video_attempt", videoTrack_ && videoTrack_->isOpen() ? "open" : "not_open");
+    }
+    if (!videoTrack_ || !videoTrack_->isOpen() || !data || size == 0) {
         return {};
     }
 
@@ -468,6 +489,10 @@ WebRTCStreamer::VideoSubmission WebRTCStreamer::SendVideoFrame(const uint8_t* da
         submission.submitted = allPacketsSent;
         submission.recoveryPoint = allPacketsSent && recoveryPoint;
         submission.rtpTimestamp = rtpTimestamp;
+        if (allPacketsSent && !loggedVideoSubmission_) {
+            loggedVideoSubmission_ = true;
+            ConnectionLog::Event("first_video_submitted", recoveryPoint ? "idr" : "delta");
+        }
         return submission;
     } catch (const std::exception& e) {
         std::cerr << "[WebRTC Host WARNING] SendVideoFrame: " << e.what() << std::endl;

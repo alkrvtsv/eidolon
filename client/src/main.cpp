@@ -25,6 +25,7 @@
 #include <cmath>
 #include <windows.h>
 #include "performance_log.h"
+#include "connection_log.h"
 #include "wlan_trace.h"
 
 struct EncodedVideoPacket {
@@ -124,7 +125,20 @@ public:
     SdlRuntime& operator=(const SdlRuntime&) = delete;
 };
 
+// Measure completed calls, including nested input sends. Never record the event payload.
+struct UiCall {
+    using Clock = std::chrono::steady_clock;
+    const char* stage;
+    Clock::time_point start{Clock::now()};
+    ~UiCall() noexcept {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+        if (ms.count() >= 200) ConnectionLog::Event("ui_slow_ms", stage, ms.count());
+    }
+};
+
 int main(int argc, char* argv[]) try {
+    if (!ConnectionLog::Start("client_connection_")) std::cerr << "[Client] Cannot open connection log\n";
+    ConnectionLog::Event("client_start");
     EnableHighDPI();
     rtc::InitLogger(rtc::LogLevel::Warning);
 
@@ -360,8 +374,12 @@ int main(int argc, char* argv[]) try {
         ++presentedFrames;
         clientRenderedFrames.fetch_add(1, std::memory_order_relaxed);
         const auto presentedAt = std::chrono::steady_clock::now();
-        lastRenderOutputMs.store(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            presentedAt.time_since_epoch()).count()), std::memory_order_relaxed);
+        const auto presentedMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            presentedAt.time_since_epoch()).count());
+        const auto previousMs = lastRenderOutputMs.load(std::memory_order_relaxed);
+        lastRenderOutputMs.store(presentedMs, std::memory_order_relaxed);
+        if (!previousMs) ConnectionLog::Event("first_present");
+        else if (presentedMs - previousMs >= 300) ConnectionLog::Event("present_gap_ms", presentedMs - previousMs);
 
         if (isLogging.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> lock(logMutex);
@@ -542,6 +560,7 @@ int main(int argc, char* argv[]) try {
                         std::cerr << "[Client ANOMALY] Network stall: no video packets for "
                                   << (nowMs - lastNet) << " ms | Assembled: "
                                   << clientAssembledFrames.load(std::memory_order_relaxed) << std::endl;
+                        ConnectionLog::Event("network_idle_ms", nowMs - lastNet);
                         lastNetAlert = nowAlert;
                     }
                 }
@@ -612,6 +631,7 @@ int main(int argc, char* argv[]) try {
                               << " | QPushFail: " << clientQueuePushFails.load(std::memory_order_relaxed)
                               << " | Decoded: " << clientDecodedFrames.load(std::memory_order_relaxed)
                               << " | Rendered: " << clientRenderedFrames.load(std::memory_order_relaxed) << std::endl;
+                    ConnectionLog::Event("decoder_idle_ms", nowMs - lastDec);
                     lastDecAlert = nowAlert;
                 }
             }
@@ -636,6 +656,7 @@ int main(int argc, char* argv[]) try {
     });
 
     inputHandler.SetInputCallback([&](const uint8_t* data, size_t size) {
+        const UiCall timer{"input_send"};
         client.SendInputData(data, size);
     });
 
@@ -668,6 +689,7 @@ int main(int argc, char* argv[]) try {
             lastFrameGeneration == pkt.generation) {
             pkt.frameIntervalMs = std::chrono::duration<float, std::milli>(now - lastPacketReceiveTime).count();
             pkt.frameJitterMs = std::abs(pkt.frameIntervalMs - targetIntervalMs);
+            if (pkt.frameIntervalMs >= 300.0f) ConnectionLog::Event("arrival_gap_ms", pkt.frameIntervalMs);
         }
         lastPacketReceiveTime = now;
         lastFrameGeneration = pkt.generation;
@@ -718,26 +740,45 @@ int main(int argc, char* argv[]) try {
     bool running = true;
     SDL_Event event;
     auto nextHeartbeat = std::chrono::steady_clock::now();
+    auto poll = [&] {
+        const UiCall timer{"sdl_poll"};
+        return SDL_PollEvent(&event);
+    };
+    auto processInput = [&] {
+        const UiCall timer{"input_handler"};
+        inputHandler.ProcessEvent(event);
+    };
+    ConnectionLog::Event("ui_ready");
 
     while (running && !renderFailed.load(std::memory_order_relaxed)) {
         // Tie liveness to the thread that processes key-up and button-up events.
         const auto inputTime = std::chrono::steady_clock::now();
+        const auto received = clientAssembledFrames.load(std::memory_order_relaxed);
+        const auto decoded = clientDecodedFrames.load(std::memory_order_relaxed);
+        const auto rendered = clientRenderedFrames.load(std::memory_order_relaxed);
         if (client.TakeInputReset()) {
             inputHandler.ForgetPressedInputs();
             nextHeartbeat = inputTime;
         }
         if (inputTime >= nextHeartbeat) {
+            const UiCall timer{"heartbeat"};
             client.SendInputHeartbeat();
             nextHeartbeat = inputTime + std::chrono::milliseconds(250);
         }
-        audioPlayer.RetryOutput(inputTime);
-        while (!renderFailed.load(std::memory_order_relaxed) && SDL_PollEvent(&event)) {
+        {
+            const UiCall timer{"audio_retry"};
+            audioPlayer.RetryOutput(inputTime);
+        }
+        while (!renderFailed.load(std::memory_order_relaxed) && poll()) {
+            const UiCall dispatch{"dispatch"};
             if (event.type == cursorShapeEventId) {
+                const UiCall timer{"cursor_shape"};
                 auto eventData = cursorShapes.Take(event.user.data1);
                 if (eventData) {
                     inputHandler.UpdateCursorShape(eventData->shape, eventData->pixels.data());
                 }
             } else if (event.type == cursorPositionEventId) {
+                const UiCall timer{"cursor_mode"};
                 auto posData = cursorPositions.Take(event.user.data1);
                 if (posData) {
                     inputHandler.UpdateCursorPosition(*posData);
@@ -815,11 +856,13 @@ int main(int argc, char* argv[]) try {
                         }
                     }
                 } else {
-                    inputHandler.ProcessEvent(event);
+                    processInput();
                 }
             } else if (event.type == SDL_AUDIODEVICEADDED && event.adevice.iscapture == 0) {
+                const UiCall timer{"audio_open"};
                 audioPlayer.TryOpenDevice();
             } else if (event.type == SDL_AUDIODEVICEREMOVED && event.adevice.iscapture == 0) {
+                const UiCall timer{"audio_remove"};
                 audioPlayer.OnOutputRemoved(event.adevice.which);
             } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_RESIZED) {
                 RECT curRect = {};
@@ -836,12 +879,21 @@ int main(int argc, char* argv[]) try {
                 pendingResize.store(true);
                 signalVideo();
             } else {
-                inputHandler.ProcessEvent(event);
+                processInput();
             }
         }
         if (traceFile.is_open()) client.trace.Drain(traceFile, std::chrono::steady_clock::now());
         SDL_Delay(1);
+        const auto loopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - inputTime).count();
+        if (loopMs >= 200) {
+            ConnectionLog::Event("ui_loop_ms", loopMs,
+                "assembled", clientAssembledFrames.load(std::memory_order_relaxed) - received,
+                "decoded", clientDecodedFrames.load(std::memory_order_relaxed) - decoded,
+                "presented", clientRenderedFrames.load(std::memory_order_relaxed) - rendered);
+        }
     }
+    ConnectionLog::Event("ui_exit");
     stopTrace();
 
     return renderFailed.load(std::memory_order_relaxed) ? -1 : 0;

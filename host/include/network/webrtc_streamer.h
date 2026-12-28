@@ -109,6 +109,8 @@ private:
     std::vector<rtc::Candidate> pendingCandidates_;
 
     uint16_t rtpSequenceNumber_{0};
+    bool loggedVideoAttempt_{false};
+    bool loggedVideoSubmission_{false};
     uint32_t rtpSsrc_{0x12345678};
 
     std::atomic<FeedbackSample> feedback_{};

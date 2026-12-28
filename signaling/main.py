@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import secrets
+import time
 import websockets
 from websockets.exceptions import ConnectionClosed
 
@@ -9,6 +10,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 PROTOCOL_VERSION = 1
 STREAM_PROFILE = "hevc-opus-input-v2"
+events = logging.getLogger("eidolon.connection")
+
+
+def enable_connection_log():
+    # Keep third-party diagnostics, session IDs, SDP and ICE addresses out of the file.
+    try:
+        handler = logging.FileHandler(f"signaling_connection_{time.time_ns() // 1_000_000}.log",
+                                      encoding="utf-8")
+    except OSError:
+        logging.warning("Cannot open signaling connection log")
+        return
+    remaining = 8192
+
+    def limit_events(record):
+        nonlocal remaining
+        if remaining <= 0:
+            return False
+        remaining -= 1
+        return True
+
+    handler.addFilter(limit_events)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    events.addHandler(handler)
+    return handler
 
 
 def uses_supported_version(message):
@@ -40,6 +65,7 @@ class Signaling:
         if self.session_id is None:
             return
 
+        events.info("session_end")
         message = self.session_message("end_session")
         self.session_id = None
         for websocket in self.clients.values():
@@ -53,7 +79,10 @@ class Signaling:
         message = self.session_message("start_session")
         message["profile"] = STREAM_PROFILE
         if not await self.send(self.clients["client"], message) or not await self.send(self.clients["host"], message):
+            events.info("session_start_failed")
             await self.end_session()
+        else:
+            events.info("session_start_sent")
 
     async def route(self, role, data):
         if self.session_id is None or not uses_supported_version(data) or data.get("sessionId") != self.session_id:
@@ -79,9 +108,13 @@ class Signaling:
         message.update((field, data[field]) for field in fields)
         target = self.clients["client" if role == "host" else "host"]
         if not await self.send(target, message):
+            events.info("forward_failed %s %s", role, message_type)
             await self.end_session()
+        else:
+            events.info("forwarded %s %s", role, message_type)
 
     async def handle(self, websocket):
+        events.info("ws_open")
         role = None
         try:
             async for message in websocket:
@@ -99,6 +132,7 @@ class Signaling:
                         requested_role = data.get("role")
                         if (requested_role not in ("host", "client") or not uses_supported_version(data) or
                                 data.get("profile") != STREAM_PROFILE):
+                            events.info("protocol_rejected")
                             await self.send(websocket, {"type": "protocol_error", "version": PROTOCOL_VERSION,
                                                         "profile": STREAM_PROFILE})
                             return
@@ -106,11 +140,11 @@ class Signaling:
                         # A reconnect must not evict a live peer. Returning closes only
                         # this socket; the caller can retry once the old handler exits.
                         if requested_role in self.clients:
-                            logging.info("Role already in use: %s", requested_role)
+                            events.info("role_busy %s", requested_role)
                             return
                         role = requested_role
                         self.clients[role] = websocket
-                        logging.info("Registered: %s", role)
+                        events.info("registered %s", role)
                         await self.start_session()
                     elif self.clients.get(role) is websocket:
                         await self.route(role, data)
@@ -121,16 +155,28 @@ class Signaling:
                 if role is not None and self.clients.get(role) is websocket:
                     del self.clients[role]
                     await self.end_session()
-                    logging.info("Disconnected: %s", role)
+                    events.info("disconnected %s", role)
+                else:
+                    events.info("ws_closed_unregistered")
 
 KEEPALIVE = dict(ping_interval=2, ping_timeout=4, close_timeout=1)
 
 
 async def main():
     signaling = Signaling()
+    events.info("server_start")
     async with websockets.serve(signaling.handle, "0.0.0.0", 8080, **KEEPALIVE):
+        events.info("listening")
         logging.info("Сигнальный сервер запущен на ws://0.0.0.0:8080")
         await asyncio.Future()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    enable_connection_log()
+    try:
+        asyncio.run(main())
+    except OSError as error:
+        events.error("server_os_error %s", error.errno)
+        raise
+    except Exception as error:
+        events.error("server_error %s", type(error).__name__)
+        raise
