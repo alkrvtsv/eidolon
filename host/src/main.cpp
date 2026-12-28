@@ -3,6 +3,7 @@
 #include "spsc_queue.h"
 #include "capture/dxgi_capturer.h"
 #include "capture/desktop_frame.h"
+#include "capture/frame_pacer.h"
 #include "color_converter/d3d11_video_processor.h"
 #include "encoder/nvenc_encoder.h"
 #include "audio/wasapi_opus_capturer.h"
@@ -199,19 +200,11 @@ int main(int argc, char* argv[]) {
         }
 
         std::atomic<VideoRates> desiredVideoRates{VideoRates{}};
-        int64_t sessionMinIntervalUs = 10000;
 
         EncoderConfig encConfig;
         encConfig.width = capturer.GetWidth();
         encConfig.height = capturer.GetHeight();
         ConfigureEncoderRates(encConfig, desiredVideoRates.load(std::memory_order_relaxed));
-
-        auto updateEncoderRates = [&](VideoRates rates) {
-            if (rates.fps != encConfig.frameRateNum) {
-                sessionMinIntervalUs = 1'000'000 / rates.fps;
-            }
-            ConfigureEncoderRates(encConfig, rates);
-        };
 
         NVENCEncoder encoder(stopRequested);
         if (!encoder.Initialize(capturer.GetDevice(), encConfig)) {
@@ -411,8 +404,10 @@ int main(int argc, char* argv[]) {
 
         using Frame = DesktopFrame<ComPtr<ID3D11Texture2D>>;
         Frame desktop;
+        FramePacer pacer;
         auto recoverDesktop = [&] {
             desktop = {};
+            pacer = {};
             std::cout << "[Host WARNING] Reinitializing desktop capture\n";
             HRESULT lastFailure = S_OK;
             while (!stopRequested.load(std::memory_order_relaxed)) {
@@ -421,7 +416,7 @@ int main(int argc, char* argv[]) {
                     if (stopRequested.load(std::memory_order_relaxed)) return false;
                     encConfig.width = capturer.GetWidth();
                     encConfig.height = capturer.GetHeight();
-                    updateEncoderRates(desiredVideoRates.load(std::memory_order_relaxed));
+                    ConfigureEncoderRates(encConfig, desiredVideoRates.load(std::memory_order_relaxed));
                     if (!restartVideoPipeline()) return false;
                     std::cout << "[Host] Desktop restored: " << encConfig.width << "x" << encConfig.height << '\n';
                     return true;
@@ -530,7 +525,8 @@ int main(int argc, char* argv[]) {
             
             const auto rates = desiredVideoRates.load(std::memory_order_relaxed);
             if (rates.fps != encConfig.frameRateNum) {
-                updateEncoderRates(rates);
+                ConfigureEncoderRates(encConfig, rates);
+                pacer = {};
                 std::cout << "[Host] IDR-only video pipeline: " << rates.fps << " FPS, "
                           << (rates.bitrateBps / 1'000'000) << " Mbps" << std::endl;
 
@@ -541,7 +537,7 @@ int main(int argc, char* argv[]) {
                         capturer.GetContext()->CopyResource(dst.Get(), src.Get());
                     });
             } else if (rates.bitrateBps != encConfig.bitRate) {
-                updateEncoderRates(rates);
+                ConfigureEncoderRates(encConfig, rates);
                 encoder.SetBitrate(rates.bitrateBps);
             }
 
@@ -551,7 +547,8 @@ int main(int argc, char* argv[]) {
             }
 
             ComPtr<ID3D11Texture2D> capturedTexture;
-            CaptureStatus status = capturer.AcquireFrame(capturedTexture.GetAddressOf(), 2);
+            CaptureStatus status = capturer.AcquireFrame(capturedTexture.GetAddressOf(),
+                                                         static_cast<uint32_t>(FramePacer::CaptureTimeout.count()));
 
             auto now = std::chrono::steady_clock::now();
 
@@ -581,12 +578,17 @@ int main(int argc, char* argv[]) {
 
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastEncodeTime);
             const bool idrDue = forceIDR && now >= nextIdrAttempt && streamer.IsPeerConnected();
-            const auto action = desktop.Select(elapsed, std::chrono::microseconds(sessionMinIntervalUs), idrDue);
+            const auto action = desktop.Select(elapsed, pacer.Interval(encConfig.frameRateNum), idrDue);
             if (action == Frame::Action::Wait) continue;
             const auto result = encodeVideoFrame(now, action == Frame::Action::Repeat, desktop.ConversionMs());
             if (result == EncodeStatus::Stopped) return 0;
             if (result == EncodeStatus::Fatal) return -1;
             if (result == EncodeStatus::FrameReady) desktop.Encoded();
+            if (result == EncodeStatus::FrameReady && action == Frame::Action::Encode && !idrDue) {
+                pacer.OnEncoded(encConfig.frameRateNum, elapsed);
+            } else {
+                pacer = {};
+            }
             lastEncodeTime = now;
         }
 
