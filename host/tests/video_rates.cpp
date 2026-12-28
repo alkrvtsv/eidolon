@@ -29,6 +29,70 @@ static bool CheckLossBurst(int lossyReports, uint32_t minimumBps, int cleanRepor
     return report(0) == ceiling && controller.Target().fps == 120;
 }
 
+static bool CheckPartialRecovery() {
+    using namespace std::chrono_literals;
+    VideoRateController controller;
+    VideoRateController::Clock::time_point now{};
+    ClientConfigMessage config;
+    config.refreshRate = 120;
+    config.maxBitrateKbps = 50'000;
+    controller.BeginSession(now);
+    controller.Configure(config, now);
+    auto report = [&](float loss) {
+        now += 200ms;
+        controller.OnFeedback(loss, now);
+        return controller.Target().bitrateBps;
+    };
+    for (int i = 0; i < 45; ++i) report(0);
+    for (int i = 0; i < 12; ++i) report(0.10f);
+    // After the outage the path can only sustain 20 Mbps. Model a 10% loss
+    // report whenever a probe exceeds that limit.
+    constexpr uint32_t capacity = 20'000'000;
+    auto previous = controller.Target().bitrateBps;
+    bool crossed = false;
+    for (int i = 0; i < 60; ++i) {
+        const bool overloaded = previous > capacity;
+        const auto next = report(overloaded ? 0.10f : 0.0f);
+        if (overloaded && next >= previous) return false;
+        if (crossed && next > previous + 1'000'000) return false;
+        if (next > capacity + 2'000'000) return false;
+        if (next > capacity) crossed = true;
+        previous = next;
+    }
+    return crossed;
+}
+
+static bool CheckRecoveryBoundaries() {
+    using namespace std::chrono_literals;
+    VideoRateController controller;
+    VideoRateController::Clock::time_point now{};
+    ClientConfigMessage config;
+    config.maxBitrateKbps = 50'000;
+    controller.BeginSession(now);
+    controller.Configure(config, now);
+    auto report = [&](float loss) {
+        now += 200ms;
+        controller.OnFeedback(loss, now);
+        return controller.Target().bitrateBps;
+    };
+    for (int i = 0; i < 6; ++i) report(0);
+    if (controller.Target().bitrateBps != 37'000'000) return false; // Startup is still additive.
+    const auto low = report(0.10f);
+    for (int i = 0; i < 5; ++i) report(0);
+    now += 2s;
+    if (report(0) != low + 2'000'000) return false; // Missing reports break the clean window.
+    config.maxBitrateKbps = 34'000;
+    controller.Configure(config, now);
+    for (int i = 0; i < 6; ++i) report(0);
+    if (controller.Target().bitrateBps != 34'000'000) return false;
+    report(0.10f);
+    controller.BeginSession(now);
+    config.maxBitrateKbps = 50'000;
+    controller.Configure(config, now);
+    for (int i = 0; i < 6; ++i) report(0);
+    return controller.Target().bitrateBps == 37'000'000;
+}
+
 static bool CheckFpsTransitions() {
     using namespace std::chrono_literals;
     VideoRateController controller;
@@ -114,8 +178,10 @@ int main() {
     config.refreshRate = 0;
     controller.Configure(config, start + 7s);
     if (bps() != 35'000'000 || controller.Target().fps != 60) return 13;
-    if (!CheckLossBurst(1, 42'500'000, 24)) return 15;
-    if (!CheckLossBurst(12, 8'000'000, 126)) return 16;
+    if (!CheckLossBurst(1, 42'500'000, 15)) return 15;
+    if (!CheckLossBurst(12, 8'000'000, 66)) return 16;
     if (!CheckFpsTransitions()) return 17;
+    if (!CheckPartialRecovery()) return 18;
+    if (!CheckRecoveryBoundaries()) return 19;
     return 0;
 }
