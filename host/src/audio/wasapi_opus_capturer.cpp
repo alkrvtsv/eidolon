@@ -1,4 +1,5 @@
 #include "audio/wasapi_opus_capturer.h"
+#include "audio/capture_loop.h"
 #include "protocol.h"
 #include <windows.h>
 #include <mmsystem.h>
@@ -6,6 +7,7 @@
 #include <audioclient.h>
 #include <algorithm>
 #include <chrono>
+#include <system_error>
 #include <iostream>
 #include <vector>
 
@@ -87,8 +89,6 @@ bool WasapiOpusCapturer::InitializeCodecs() {
 }
 
 bool WasapiOpusCapturer::InitializeDevice() {
-    ShutdownDevice();
-
     if (!deviceEnumerator_) return false;
 
     ComPtr<IMMDevice> device;
@@ -187,12 +187,12 @@ bool WasapiOpusCapturer::InitializeDevice() {
         return false;
     }
 
-    deviceReady_ = true;
-    return true;
+    deviceStarted_ = SUCCEEDED(audioClient_->Start());
+    return deviceStarted_;
 }
 
 void WasapiOpusCapturer::ShutdownDevice() noexcept {
-    if (audioClient_) {
+    if (deviceStarted_) {
         audioClient_->Stop();
     }
     captureClient_.Reset();
@@ -201,242 +201,190 @@ void WasapiOpusCapturer::ShutdownDevice() noexcept {
         swr_free(&swrCtx_);
         swrCtx_ = nullptr;
     }
-    deviceReady_ = false;
+    deviceStarted_ = false;
 }
 
 bool WasapiOpusCapturer::Initialize() {
     Shutdown();
-
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (SUCCEEDED(hr)) {
-        comInitialized_ = true;
-    } else if (hr == RPC_E_CHANGED_MODE) {
-        comInitialized_ = false;
-    } else {
-        return false;
-    }
-
     deviceChangedEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!deviceChangedEvent_) {
+    if (!deviceChangedEvent_ || !InitializeCodecs()) {
         Shutdown();
         return false;
     }
-
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&deviceEnumerator_));
-    if (FAILED(hr)) {
-        Shutdown();
-        return false;
-    }
-
-    hr = deviceEnumerator_->RegisterEndpointNotificationCallback(this);
-    if (FAILED(hr)) {
-        Shutdown();
-        return false;
-    }
-
-    if (!InitializeCodecs()) {
-        Shutdown();
-        return false;
-    }
-
-    if (!InitializeDevice()) {
-        std::cerr << "[Host] Audio device not found, waiting for device connection..." << std::endl;
-    }
-
     return true;
 }
 
 void WasapiOpusCapturer::Shutdown() noexcept {
     Stop();
-
-    if (deviceEnumerator_) {
-        deviceEnumerator_->UnregisterEndpointNotificationCallback(this);
-        deviceEnumerator_.Reset();
-    }
-
     if (opusEncoder_) {
         opus_encoder_destroy(opusEncoder_);
         opusEncoder_ = nullptr;
     }
-
-    ShutdownDevice();
-
     if (deviceChangedEvent_) {
         CloseHandle(deviceChangedEvent_);
         deviceChangedEvent_ = nullptr;
     }
-
-    if (comInitialized_) {
-        CoUninitialize();
-        comInitialized_ = false;
-    }
 }
 
 bool WasapiOpusCapturer::Start() {
-    if (running_.exchange(true)) return true;
-    if (captureThread_.joinable()) {
-        captureThread_.join();
-    }
-    if (!opusEncoder_) {
-        running_ = false;
+    if (!opusEncoder_ || !deviceChangedEvent_) return false;
+    if (running_.load()) return true;
+    if (captureThread_.joinable()) captureThread_.join();
+    running_.store(true);
+    try {
+        captureThread_ = std::thread([this] {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (FAILED(hr)) {
+                std::cerr << "[Host Audio] COM initialization failed: " << hr << '\n';
+                running_.store(false);
+                return;
+            }
+            const bool timerActive = timeBeginPeriod(1) == TIMERR_NOERROR;
+            try {
+                CaptureLoop();
+            } catch (const std::exception& error) {
+                std::cerr << "[Host Audio] Capture failed: " << error.what() << '\n';
+            }
+            ShutdownDevice();
+            if (deviceEnumerator_) {
+                deviceEnumerator_->UnregisterEndpointNotificationCallback(this);
+                deviceEnumerator_.Reset();
+            }
+            if (timerActive) timeEndPeriod(1);
+            CoUninitialize();
+            running_.store(false);
+        });
+    } catch (const std::system_error& error) {
+        running_.store(false);
+        std::cerr << "[Host Audio] Cannot start worker: " << error.what() << '\n';
         return false;
     }
-
-    if (deviceReady_ && audioClient_) {
-        HRESULT hr = audioClient_->Start();
-        if (FAILED(hr)) {
-            deviceReady_ = false;
-        }
-    }
-
-    captureThread_ = std::thread([this]() {
-        bool threadComInit = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
-        timeBeginPeriod(1);
-
-        constexpr int kOpusFrameSize = 960;
-        constexpr size_t kOpusFrameFloats = static_cast<size_t>(kOpusFrameSize * 2);
-        constexpr size_t kRingBufferCapacity = 48000 * 2;
-        constexpr size_t kMaxResampleFloats = 8192 * 2;
-
-        std::vector<float> ringBuffer(kRingBufferCapacity, 0.0f);
-        size_t ringReadPos = 0;
-        size_t ringAvailable = 0;
-        std::vector<float> resampleOutBuffer(kMaxResampleFloats, 0.0f);
-        std::vector<float> encodeFrameBuffer(kOpusFrameFloats, 0.0f);
-        std::vector<uint8_t> opusPacket(ProtocolLimits::OPUS_PACKET_BYTES);
-
-        while (running_) {
-            if (notificationError_.load(std::memory_order_relaxed) != ERROR_SUCCESS) {
-                const DWORD error = notificationError_.exchange(ERROR_SUCCESS, std::memory_order_relaxed);
-                std::cerr << "[Host Audio] Failed to signal device change: " << error << '\n';
-            }
-            if (!deviceReady_) {
-                const DWORD wait = WaitForSingleObject(deviceChangedEvent_, 250);
-                if (wait == WAIT_TIMEOUT) continue;
-                if (wait != WAIT_OBJECT_0) {
-                    const DWORD error = wait == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
-                    std::cerr << "[Host Audio] Wait for device change failed: " << error << '\n';
-                    break;
-                }
-                if (!running_) break;
-
-                if (InitializeDevice()) {
-                    HRESULT hrStart = audioClient_->Start();
-                    if (SUCCEEDED(hrStart)) {
-                        std::cout << "[Host] Audio device connected, capture started" << std::endl;
-                        ringReadPos = 0;
-                        ringAvailable = 0;
-                    } else {
-                        deviceReady_ = false;
-                    }
-                }
-                continue;
-            }
-
-            UINT32 packetLength = 0;
-            HRESULT hrPacket = captureClient_->GetNextPacketSize(&packetLength);
-
-            if (FAILED(hrPacket)) {
-                std::cerr << "[Host] Audio device lost, waiting for reconnection..." << std::endl;
-                ShutdownDevice();
-                continue;
-            }
-
-            if (packetLength == 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                continue;
-            }
-
-            while (packetLength > 0 && running_) {
-                BYTE* data = nullptr;
-                UINT32 numFrames = 0;
-                DWORD flags = 0;
-                hrPacket = captureClient_->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
-                if (FAILED(hrPacket)) break;
-
-                int convertedSamples = 0;
-                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                    int64_t dstSamples = av_rescale_rnd(numFrames, 48000, sampleRate_, AV_ROUND_UP);
-                    convertedSamples = static_cast<int>(std::min<int64_t>(dstSamples, kMaxResampleFloats / 2));
-                    std::fill(resampleOutBuffer.begin(), resampleOutBuffer.begin() + (convertedSamples * 2), 0.0f);
-                } else if (data && swrCtx_) {
-                    int maxOutSamples = swr_get_out_samples(swrCtx_, static_cast<int>(numFrames));
-                    if (maxOutSamples > 0 && static_cast<size_t>(maxOutSamples * 2) <= kMaxResampleFloats) {
-                        uint8_t* outData[1] = { reinterpret_cast<uint8_t*>(resampleOutBuffer.data()) };
-                        const uint8_t* inData[1] = { data };
-                        convertedSamples = swr_convert(
-                            swrCtx_,
-                            outData,
-                            maxOutSamples,
-                            inData,
-                            static_cast<int>(numFrames)
-                        );
-                    }
-                }
-
-                captureClient_->ReleaseBuffer(numFrames);
-
-                if (convertedSamples > 0) {
-                    size_t convertedFloats = static_cast<size_t>(convertedSamples * 2);
-                    size_t writePos = (ringReadPos + ringAvailable) % kRingBufferCapacity;
-                    for (size_t i = 0; i < convertedFloats; ++i) {
-                        if (ringAvailable < kRingBufferCapacity) {
-                            ringBuffer[writePos] = resampleOutBuffer[i];
-                            writePos = (writePos + 1) % kRingBufferCapacity;
-                            ringAvailable++;
-                        } else {
-                            ringBuffer[ringReadPos] = resampleOutBuffer[i];
-                            ringReadPos = (ringReadPos + 1) % kRingBufferCapacity;
-                        }
-                    }
-                }
-
-                while (ringAvailable >= kOpusFrameFloats) {
-                    for (size_t i = 0; i < kOpusFrameFloats; ++i) {
-                        encodeFrameBuffer[i] = ringBuffer[(ringReadPos + i) % kRingBufferCapacity];
-                    }
-                    ringReadPos = (ringReadPos + kOpusFrameFloats) % kRingBufferCapacity;
-                    ringAvailable -= kOpusFrameFloats;
-
-                    opus_int32 encodedBytes = opus_encode_float(
-                        opusEncoder_,
-                        encodeFrameBuffer.data(),
-                        kOpusFrameSize,
-                        opusPacket.data(),
-                        static_cast<opus_int32>(opusPacket.size())
-                    );
-                    if (encodedBytes > 0 && encodedAudioCallback_) {
-                        encodedAudioCallback_(opusPacket.data(), static_cast<size_t>(encodedBytes));
-                    }
-                }
-
-                captureClient_->GetNextPacketSize(&packetLength);
-            }
-        }
-
-        timeEndPeriod(1);
-        if (threadComInit) {
-            CoUninitialize();
-        }
-        running_.store(false);
-    });
-
     return true;
 }
 
-void WasapiOpusCapturer::Stop() noexcept {
-    const bool wasRunning = running_.exchange(false);
-    if (wasRunning && deviceChangedEvent_ && !SetEvent(deviceChangedEvent_)) {
-        const DWORD error = GetLastError();
-        std::cerr << "[Host Audio] Failed to wake capture thread: " << error << '\n';
-    }
-    const bool hadCaptureThread = captureThread_.joinable();
-    if (hadCaptureThread) {
-        captureThread_.join();
-    }
-    if ((wasRunning || hadCaptureThread) && audioClient_) {
-        if (const HRESULT status = audioClient_->Stop(); FAILED(status)) {
-            std::cerr << "[Host Audio] Failed to stop capture device: " << status << '\n';
+void WasapiOpusCapturer::CaptureLoop() {
+    constexpr int kOpusFrameSize = 960;
+    constexpr size_t kOpusFrameFloats = static_cast<size_t>(kOpusFrameSize * 2);
+    constexpr size_t kRingBufferCapacity = 48000 * 2;
+    constexpr size_t kMaxResampleFloats = 8192 * 2;
+
+    std::vector<float> ringBuffer(kRingBufferCapacity, 0.0f);
+    size_t ringReadPos = 0;
+    size_t ringAvailable = 0;
+    std::vector<float> resampleOutBuffer(kMaxResampleFloats, 0.0f);
+    std::vector<float> encodeFrameBuffer(kOpusFrameFloats, 0.0f);
+    std::vector<uint8_t> opusPacket(ProtocolLimits::OPUS_PACKET_BYTES);
+
+    auto wait = [&](std::chrono::milliseconds delay) {
+        if (!running_) return AudioCapture::Wake::Stop;
+        const DWORD result = WaitForSingleObject(deviceChangedEvent_, static_cast<DWORD>(delay.count()));
+        if (!running_) return AudioCapture::Wake::Stop;
+        if (result == WAIT_FAILED) {
+            std::cerr << "[Host Audio] Device wait failed: " << GetLastError() << '\n';
+            return AudioCapture::Wake::Stop;
         }
+        const auto error = notificationError_.exchange(ERROR_SUCCESS, std::memory_order_relaxed);
+        if (error != ERROR_SUCCESS) {
+            std::cerr << "[Host Audio] Device notification failed: " << error << '\n';
+            return AudioCapture::Wake::DeviceChanged;
+        }
+        return result == WAIT_OBJECT_0 ? AudioCapture::Wake::DeviceChanged : AudioCapture::Wake::Timeout;
+    };
+
+    auto open = [&] {
+        if (!deviceEnumerator_) {
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                        IID_PPV_ARGS(&deviceEnumerator_)))) return false;
+            if (FAILED(deviceEnumerator_->RegisterEndpointNotificationCallback(this))) {
+                deviceEnumerator_.Reset();
+                return false;
+            }
+        }
+        if (!InitializeDevice()) return false;
+        ringReadPos = 0;
+        ringAvailable = 0;
+        opus_encoder_ctl(opusEncoder_, OPUS_RESET_STATE);
+        std::cout << "[Host Audio] Capturing default output on thread " << GetCurrentThreadId() << '\n';
+        return true;
+    };
+
+    auto read = [&] {
+        UINT32 packetLength = 0;
+        if (FAILED(captureClient_->GetNextPacketSize(&packetLength))) return AudioCapture::Packet::DeviceLost;
+        if (!packetLength) return AudioCapture::Packet::Empty;
+
+        BYTE* data = nullptr;
+        UINT32 numFrames = 0;
+        DWORD flags = 0;
+        const HRESULT hr = captureClient_->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
+        if (hr == AUDCLNT_S_BUFFER_EMPTY) return AudioCapture::Packet::Empty;
+        if (FAILED(hr)) return AudioCapture::Packet::DeviceLost;
+
+        int convertedSamples = 0;
+        if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+            int64_t dstSamples = av_rescale_rnd(numFrames, 48000, sampleRate_, AV_ROUND_UP);
+            convertedSamples = static_cast<int>(std::min<int64_t>(dstSamples, kMaxResampleFloats / 2));
+            std::fill(resampleOutBuffer.begin(), resampleOutBuffer.begin() + (convertedSamples * 2), 0.0f);
+        } else if (data && swrCtx_) {
+            int maxOutSamples = swr_get_out_samples(swrCtx_, static_cast<int>(numFrames));
+            if (maxOutSamples > 0 && static_cast<size_t>(maxOutSamples * 2) <= kMaxResampleFloats) {
+                uint8_t* outData[1] = { reinterpret_cast<uint8_t*>(resampleOutBuffer.data()) };
+                const uint8_t* inData[1] = { data };
+                convertedSamples = swr_convert(
+                    swrCtx_,
+                    outData,
+                    maxOutSamples,
+                    inData,
+                    static_cast<int>(numFrames)
+                );
+            }
+        }
+
+        if (FAILED(captureClient_->ReleaseBuffer(numFrames))) return AudioCapture::Packet::DeviceLost;
+
+        if (convertedSamples > 0) {
+            size_t convertedFloats = static_cast<size_t>(convertedSamples * 2);
+            size_t writePos = (ringReadPos + ringAvailable) % kRingBufferCapacity;
+            for (size_t i = 0; i < convertedFloats; ++i) {
+                if (ringAvailable < kRingBufferCapacity) {
+                    ringBuffer[writePos] = resampleOutBuffer[i];
+                    writePos = (writePos + 1) % kRingBufferCapacity;
+                    ringAvailable++;
+                } else {
+                    ringBuffer[ringReadPos] = resampleOutBuffer[i];
+                    ringReadPos = (ringReadPos + 1) % kRingBufferCapacity;
+                }
+            }
+        }
+
+        while (ringAvailable >= kOpusFrameFloats) {
+            for (size_t i = 0; i < kOpusFrameFloats; ++i) {
+                encodeFrameBuffer[i] = ringBuffer[(ringReadPos + i) % kRingBufferCapacity];
+            }
+            ringReadPos = (ringReadPos + kOpusFrameFloats) % kRingBufferCapacity;
+            ringAvailable -= kOpusFrameFloats;
+
+            opus_int32 encodedBytes = opus_encode_float(
+                opusEncoder_,
+                encodeFrameBuffer.data(),
+                kOpusFrameSize,
+                opusPacket.data(),
+                static_cast<opus_int32>(opusPacket.size())
+            );
+            if (encodedBytes > 0 && encodedAudioCallback_) {
+                encodedAudioCallback_(opusPacket.data(), static_cast<size_t>(encodedBytes));
+            }
+        }
+
+        return AudioCapture::Packet::Ready;
+    };
+
+    AudioCapture::Run(wait, open, read, [this] { ShutdownDevice(); });
+}
+
+void WasapiOpusCapturer::Stop() noexcept {
+    if (running_.exchange(false) && deviceChangedEvent_ && !SetEvent(deviceChangedEvent_)) {
+        std::cerr << "[Host Audio] Failed to wake capture thread: " << GetLastError() << '\n';
     }
+    if (captureThread_.joinable()) captureThread_.join();
 }

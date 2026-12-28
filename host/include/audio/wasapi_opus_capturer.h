@@ -40,6 +40,7 @@ public:
 
 private:
     bool InitializeCodecs();
+    void CaptureLoop();
     bool InitializeDevice();
     void ShutdownDevice() noexcept;
 
@@ -53,8 +54,7 @@ private:
     uint32_t sampleRate_{48000};
     uint16_t bitsPerSample_{32};
     bool isFloat_{true};
-    bool comInitialized_{false};
-    bool deviceReady_{false};
+    bool deviceStarted_{false};
 
     std::atomic<bool> running_{false};
     std::thread captureThread_;

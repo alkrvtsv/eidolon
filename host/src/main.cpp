@@ -219,7 +219,7 @@ int main(int argc, char* argv[]) {
 
         std::atomic<uint64_t> audioEncoded{0};
         WasapiOpusCapturer audioCapturer;
-            if (!audioCapturer.Initialize()) {
+        if (!audioCapturer.Initialize()) {
             std::cerr << "[Host WARNING] Audio codecs failed to initialize, audio disabled" << std::endl;
         }
 
@@ -493,7 +493,9 @@ int main(int argc, char* argv[]) {
         };
         const std::unique_ptr<WebRTCStreamer, decltype(stopNetwork)> networkScope(&streamer, stopNetwork);
         signaling.Connect();
-        audioCapturer.Start();
+        if (!audioCapturer.Start()) {
+            std::cerr << "[Host WARNING] Audio capture did not start\n";
+        }
         std::cout << "[Host] IDR-only video pipeline ready and running..." << std::endl;
 
         auto lastEncodeTime = std::chrono::steady_clock::now();
