@@ -418,6 +418,8 @@ void WebRTCClient::Shutdown() noexcept {
 void WebRTCClient::CloseSession() noexcept {
     const auto session = session_.exchange(nullptr);
     if (session) session->Retire();
+    // All audio callbacks from this session have finished.
+    if (session && audioResetCallback_) audioResetCallback_();
     sessionExecutor_.CancelDeadline();
     {
         std::lock_guard lock(idrRequestMutex_);

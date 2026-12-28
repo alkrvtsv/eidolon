@@ -63,6 +63,9 @@ public:
     void SetAudioCallback(std::function<void(const uint8_t* data, size_t size)> callback) {
         audioCallback_ = std::move(callback);
     }
+    void SetAudioResetCallback(std::function<void()> callback) {
+        audioResetCallback_ = std::move(callback);
+    }
     void SetCursorShapeCallback(std::function<void(const CursorShapeMessage&, const uint8_t*)> callback) {
         cursorShapeCallback_ = std::move(callback);
     }
@@ -166,6 +169,7 @@ private:
     std::function<void(const std::string&)> signalingSend_;
     VideoCallback videoCallback_;
     std::function<void(const uint8_t* data, size_t size)> audioCallback_;
+    std::function<void()> audioResetCallback_;
     std::function<void(const CursorShapeMessage&, const uint8_t*)> cursorShapeCallback_;
     std::function<void(const CursorPositionMessage&)> cursorPositionCallback_;
     std::function<void()> decoderResetCallback_;

@@ -4,7 +4,7 @@
 #include "audio/pcm_tail.h"
 #include <SDL2/SDL.h>
 #include <opus/opus.h>
-#include <atomic>
+#include <mutex>
 
 class SDLOpusPlayer final : public IAudioPlayer {
 public:
@@ -19,7 +19,9 @@ public:
         bool cleared{false};
     };
     bool DecodeAndPlay(const uint8_t* data, size_t size, QueueSample& sample);
-    bool TryOpenDevice();
+    SDL_AudioDeviceID TryOpenDevice();
+    void OnOutputRemoved(SDL_AudioDeviceID removed);
+    void ResetStream() noexcept;
 
 private:
     static constexpr int kSampleRate = 48000;
@@ -29,7 +31,9 @@ private:
 
     PcmTail<kSampleRate * kChannels * 40 / 1000> tail_;
     OpusDecoder* decoder_{nullptr};
-    std::atomic<SDL_AudioDeviceID> deviceId_{0};
+    // Device lifecycle runs on the SDL thread, playback and reset on WebRTC threads.
+    std::mutex playbackMutex_;
+    SDL_AudioDeviceID deviceId_{0};
     bool audioSubsystemReady_{false};
     float pcmOutBuffer_[kMaxFrameSize * kChannels]{};
 };

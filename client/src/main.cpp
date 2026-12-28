@@ -693,6 +693,7 @@ int main(int argc, char* argv[]) try {
         return VideoSubmission::QueueFull;
     });
 
+    client.SetAudioResetCallback([&audioPlayer] { audioPlayer.ResetStream(); });
     client.SetAudioCallback([&](const uint8_t* data, size_t size) {
         const auto at = std::chrono::steady_clock::now();
         SDLOpusPlayer::QueueSample sample;
@@ -841,6 +842,8 @@ int main(int argc, char* argv[]) try {
                 }
             } else if (event.type == SDL_AUDIODEVICEADDED && event.adevice.iscapture == 0) {
                 audioPlayer.TryOpenDevice();
+            } else if (event.type == SDL_AUDIODEVICEREMOVED && event.adevice.iscapture == 0) {
+                audioPlayer.OnOutputRemoved(event.adevice.which);
             } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_RESIZED) {
                 RECT curRect = {};
                 if (!GetClientRect(hwnd, &curRect)) {

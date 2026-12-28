@@ -32,12 +32,13 @@ bool SDLOpusPlayer::Initialize() {
     return true;
 }
 
-bool SDLOpusPlayer::TryOpenDevice() {
-    if (deviceId_.load(std::memory_order_acquire) != 0) {
-        return true;
+SDL_AudioDeviceID SDLOpusPlayer::TryOpenDevice() {
+    {
+        std::lock_guard lock(playbackMutex_);
+        if (deviceId_) return deviceId_;
     }
     if (!audioSubsystemReady_) {
-        return false;
+        return 0;
     }
 
     SDL_AudioSpec desiredSpec = {};
@@ -50,25 +51,53 @@ bool SDLOpusPlayer::TryOpenDevice() {
     SDL_AudioSpec obtainedSpec = {};
     SDL_AudioDeviceID newDeviceId = SDL_OpenAudioDevice(nullptr, 0, &desiredSpec, &obtainedSpec, 0);
     if (newDeviceId == 0) {
-        return false;
+        return 0;
     }
 
     SDL_PauseAudioDevice(newDeviceId, 0);
-    deviceId_.store(newDeviceId, std::memory_order_release);
+    {
+        std::lock_guard lock(playbackMutex_);
+        deviceId_ = newDeviceId;
+    }
     std::cout << "[Client] Audio device connected, playback started" << std::endl;
-    return true;
+    return newDeviceId;
+}
+
+void SDLOpusPlayer::ResetStream() noexcept {
+    std::lock_guard lock(playbackMutex_);
+    if (deviceId_) SDL_ClearQueuedAudio(deviceId_);
+    if (decoder_) opus_decoder_ctl(decoder_, OPUS_RESET_STATE);
+    tail_.count = 0;
+}
+
+void SDLOpusPlayer::OnOutputRemoved(SDL_AudioDeviceID removed) {
+    {
+        std::lock_guard lock(playbackMutex_);
+        if (!removed || removed != deviceId_) return;
+        deviceId_ = 0;
+        tail_.count = 0;
+        if (decoder_) opus_decoder_ctl(decoder_, OPUS_RESET_STATE);
+    }
+    // Closing a backend can block. Audio callbacks see no device in the meantime.
+    SDL_CloseAudioDevice(removed);
+    if (!TryOpenDevice()) {
+        std::cerr << "[Client] Waiting for an audio output device\n";
+    }
 }
 
 void SDLOpusPlayer::Shutdown() noexcept {
-    SDL_AudioDeviceID dev = deviceId_.exchange(0, std::memory_order_acq_rel);
-    if (dev != 0) {
-        SDL_CloseAudioDevice(dev);
+    SDL_AudioDeviceID dev;
+    {
+        std::lock_guard lock(playbackMutex_);
+        dev = deviceId_;
+        deviceId_ = 0;
+        tail_.count = 0;
+        if (decoder_) {
+            opus_decoder_destroy(decoder_);
+            decoder_ = nullptr;
+        }
     }
-    tail_.count = 0;
-    if (decoder_) {
-        opus_decoder_destroy(decoder_);
-        decoder_ = nullptr;
-    }
+    if (dev) SDL_CloseAudioDevice(dev);
     if (audioSubsystemReady_) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
         audioSubsystemReady_ = false;
@@ -82,7 +111,8 @@ bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size) {
 
 bool SDLOpusPlayer::DecodeAndPlay(const uint8_t* data, size_t size, QueueSample& sample) {
     sample = {};
-    SDL_AudioDeviceID dev = deviceId_.load(std::memory_order_acquire);
+    std::lock_guard lock(playbackMutex_);
+    const SDL_AudioDeviceID dev = deviceId_;
     if (!decoder_ || dev == 0 || !data || size == 0) {
         return false;
     }
