@@ -32,6 +32,10 @@ bool SDLOpusPlayer::Initialize() {
     return true;
 }
 
+void SDLOpusPlayer::RetryOutput(Clock::time_point now) {
+    if (now >= retryAt_) TryOpenDevice();
+}
+
 SDL_AudioDeviceID SDLOpusPlayer::TryOpenDevice() {
     {
         std::lock_guard lock(playbackMutex_);
@@ -51,9 +55,12 @@ SDL_AudioDeviceID SDLOpusPlayer::TryOpenDevice() {
     SDL_AudioSpec obtainedSpec = {};
     SDL_AudioDeviceID newDeviceId = SDL_OpenAudioDevice(nullptr, 0, &desiredSpec, &obtainedSpec, 0);
     if (newDeviceId == 0) {
+        // An output can become available without another SDL_AUDIODEVICEADDED.
+        retryAt_ = Clock::now() + std::chrono::seconds(1);
         return 0;
     }
 
+    retryAt_ = Clock::time_point::max();
     SDL_PauseAudioDevice(newDeviceId, 0);
     {
         std::lock_guard lock(playbackMutex_);
@@ -86,6 +93,7 @@ void SDLOpusPlayer::OnOutputRemoved(SDL_AudioDeviceID removed) {
 }
 
 void SDLOpusPlayer::Shutdown() noexcept {
+    retryAt_ = Clock::time_point::max();
     SDL_AudioDeviceID dev;
     {
         std::lock_guard lock(playbackMutex_);

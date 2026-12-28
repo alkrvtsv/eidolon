@@ -4,6 +4,7 @@
 #include "audio/pcm_tail.h"
 #include <SDL2/SDL.h>
 #include <opus/opus.h>
+#include <chrono>
 #include <mutex>
 
 class SDLOpusPlayer final : public IAudioPlayer {
@@ -20,6 +21,7 @@ public:
     };
     bool DecodeAndPlay(const uint8_t* data, size_t size, QueueSample& sample);
     SDL_AudioDeviceID TryOpenDevice();
+    void RetryOutput(std::chrono::steady_clock::time_point now);
     void OnOutputRemoved(SDL_AudioDeviceID removed);
     void ResetStream() noexcept;
 
@@ -35,5 +37,7 @@ private:
     std::mutex playbackMutex_;
     SDL_AudioDeviceID deviceId_{0};
     bool audioSubsystemReady_{false};
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point retryAt_{Clock::time_point::max()};
     float pcmOutBuffer_[kMaxFrameSize * kChannels]{};
 };

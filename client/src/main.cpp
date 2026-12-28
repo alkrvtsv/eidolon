@@ -730,6 +730,7 @@ int main(int argc, char* argv[]) try {
             client.SendInputHeartbeat();
             nextHeartbeat = inputTime + std::chrono::milliseconds(250);
         }
+        audioPlayer.RetryOutput(inputTime);
         while (!renderFailed.load(std::memory_order_relaxed) && SDL_PollEvent(&event)) {
             if (event.type == cursorShapeEventId) {
                 auto eventData = cursorShapes.Take(event.user.data1);
